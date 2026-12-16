@@ -43,3 +43,13 @@ jobs:
             echo 'Madeira required SDK field: unavailable' | tee -a "$GITHUB_STEP_SUMMARY"
             cat /tmp/madeira-sdk-probe.log
           fi
+
+  linux_control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Confirm Actions scheduling
+        run: |
+          echo "Linux runner started: $RUNNER_NAME"
+          echo "### Linux control" >> "$GITHUB_STEP_SUMMARY"
+          echo "Runner assigned: $RUNNER_NAME" >> "$GITHUB_STEP_SUMMARY"
