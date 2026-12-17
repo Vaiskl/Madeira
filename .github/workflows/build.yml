@@ -20,6 +20,8 @@ concurrency:
 jobs:
   plan:
     runs-on: xcode-27
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
     outputs:
       ipa: ${{ steps.key.outputs.ipa }}
       reuse: ${{ steps.ipa.outputs.cache-hit }}
@@ -41,6 +43,8 @@ jobs:
       - name: Check Steam connection recovery
         if: hashFiles('tests/host/check-steam-cm-transport.py') != ''
         run: python3 tests/host/check-steam-cm-transport.py
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: key
@@ -57,10 +61,13 @@ jobs:
     if: needs.plan.outputs.reuse == 'true'
     runs-on: xcode-27
     env:
+      RUSTUP_TOOLCHAIN: 1.100.1
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_RUNTIME_SDK: ${{ needs.plan.outputs.sdk }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - uses: actions/cache/restore@v4
@@ -261,6 +268,7 @@ jobs:
     if: needs.plan.outputs.reuse != 'true'
     runs-on: xcode-27
     env:
+      RUSTUP_TOOLCHAIN: 1.100.1
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}
       MADEIRA_RUNTIME_SDK: ${{ needs.plan.outputs.sdk }}
@@ -270,6 +278,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: cache-llvm
