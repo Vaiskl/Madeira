@@ -8,7 +8,7 @@ Checks:
     with default 0; its code never allocates or maps memory, opens or writes
     files; the settings catalog lists the switch, default 0;
   - the production build table, compiled on the host, obeys the table rules
-    (today it lists no build; the rules apply as soon as one is added):
+    (it lists Subliminal-Win64-Shipping.exe; the rules apply to every entry):
     lower-case .exe name, identity fields set, every site 1..15 bytes inside a
     verified range, no overlap, only the trailing immediate changes, the
     reserve exactly halves and fits 32 GB, no duplicate identity;
