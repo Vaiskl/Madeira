@@ -26171,6 +26171,191 @@ static void ios_fft_arena_patch( char *base, const IMAGE_NT_HEADERS *nt, const I
     dprintf( 2, "[fft-arena] ml1299 %s: arena 65536 MB -> %llu MB (movabs at rva 0x%lx); ml1298 reserves it real\n",
              exe, (unsigned long long)(arena >> 20), (unsigned long)(a - 2 - (uintptr_t)base) );
 }
+
+/* [binned3-512]: Unreal Engine 5 FMallocBinned3 with 512 MB pools instead of
+ * 1 GB, for one verified build of one game at a time.
+ *
+ * Why: Subliminal (Subliminal-Win64-Shipping.exe, Steam 2300840, UE 5.8.4)
+ * reserves 0xc00000000 (48 GB, MEM_TOP_DOWN | MEM_RESERVE, PAGE_NOACCESS) for
+ * Binned3's 48 pools of 1 GB; with FEX's permanent band at 0x7c00000000 -
+ * 0x8000000000 the largest free gap is 32 GB and the reserve fails (c0000017).
+ * Shrinking only the request does not work: Binned3 still puts pool N at
+ * base + N GB and later commits past a shorter reservation (c0000019, another
+ * UE 5.8 title in willfaust/Madeira#667). That title ran once EVERY site that
+ * derives the stride from 1 << bsr(0x7fffffff) -- arena init, alloc, commit,
+ * pointer -> pool and free -- used 0x3fffffff: 48 x 512 MB = 24 GB, which fits.
+ *
+ * Image code pages are private copy-on-write here: like ml1299, the sites are
+ * written after the relocations and before the protections and the JIT-pool
+ * copy. The file on disk is never written and no NtAllocateVirtualMemory rule
+ * changes. Nothing happens unless ALL of these hold:
+ *   - madeira.cfg (in practice the game's own lines) ue-binned3-512 = 1;
+ *   - the file name, TimeDateStamp, SizeOfImage and code-section geometry
+ *     match an entry of ios_b3_builds;
+ *   - the SHA-256 of every listed range matches, every site lies inside one,
+ *     and every site holds exactly its listed original bytes;
+ *   - the image has no JIT-pool copy yet;
+ *   - every page holding a site can be made writable.
+ * Only then is every site written; otherwise none is, and the reason is logged.
+ *
+ * ios_b3_builds holds NO build yet: Subliminal's sites have not been read
+ * from its executable (docs/compatibility/subliminal-binned3-512.md). Never
+ * copy offsets from another game or another build into it. */
+#define IOS_B3_MAX_INSN 15
+struct ios_b3_site
+{
+    unsigned int  rva;
+    unsigned char len;                       /* the whole instruction, 1..15 bytes */
+    unsigned char before[IOS_B3_MAX_INSN];   /* its exact original bytes */
+    unsigned char after[IOS_B3_MAX_INSN];    /* same length; only the immediate differs */
+    const char   *what;                      /* init / alloc / commit / ptr->pool / free */
+};
+struct ios_b3_range { unsigned int rva, len; unsigned char sha256[32]; };
+struct ios_b3_build
+{
+    const char *file;                        /* lower case, for ios_image_file_is */
+    const char *title;
+    unsigned int stamp, size_of_image, text_rva, text_vs, text_raw;
+    unsigned long long reserve_before, reserve_after;   /* the arena reserve, for the log */
+    const struct ios_b3_range *range;
+    unsigned int range_count;
+    const struct ios_b3_site *site;
+    unsigned int site_count;
+};
+
+static const struct ios_b3_build ios_b3_builds[] =
+{
+    /* Subliminal-Win64-Shipping.exe: not listed until its sites are verified. */
+    { NULL },
+};
+
+/* Why `base` cannot take build b's patch, or NULL when it can; *at gets the
+ * RVA a range or site check stopped at. */
+static const char *ios_b3_mismatch( const char *base, SIZE_T total_size, const IMAGE_NT_HEADERS *nt,
+                                    const IMAGE_SECTION_HEADER *sec, const struct ios_b3_build *b,
+                                    unsigned int *at )
+{
+    unsigned int i, k, j;
+    int text = 0;
+
+    *at = 0;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return "not a 64-bit x64 image";
+    if (nt->FileHeader.TimeDateStamp != b->stamp || nt->OptionalHeader.SizeOfImage != b->size_of_image ||
+        total_size < b->size_of_image) return "another build (TimeDateStamp / SizeOfImage)";
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if (sec[i].VirtualAddress == b->text_rva && sec[i].Misc.VirtualSize == b->text_vs &&
+            sec[i].SizeOfRawData == b->text_raw && (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) text = 1;
+    if (!text) return "code section geometry differs";
+    if (!b->site_count || !b->range_count) return "the build lists no sites or no verified ranges";
+    for (k = 0; k < b->range_count; k++)
+    {
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        const struct ios_b3_range *r = &b->range[k];
+
+        *at = r->rva;
+        if (!r->len || r->rva < b->text_rva || r->len > b->text_vs || r->rva - b->text_rva > b->text_vs - r->len)
+            return "a verified range lies outside the code section";
+        CC_SHA256( base + r->rva, r->len, digest );
+        if (memcmp( digest, r->sha256, sizeof(digest) )) return "verified code range differs";
+    }
+    for (k = 0; k < b->site_count; k++)
+    {
+        const struct ios_b3_site *s = &b->site[k];
+        int covered = 0;
+
+        *at = s->rva;
+        if (!s->len || s->len > IOS_B3_MAX_INSN || !memcmp( s->before, s->after, s->len ))
+            return "malformed site";
+        for (j = 0; j < b->range_count; j++)
+            if (b->range[j].len >= s->len && s->rva >= b->range[j].rva &&
+                s->rva - b->range[j].rva <= b->range[j].len - s->len) covered = 1;
+        if (!covered) return "site outside every verified range";
+        for (j = 0; j < k; j++)
+            if (s->rva < b->site[j].rva + b->site[j].len && b->site[j].rva < s->rva + s->len)
+                return "sites overlap";
+        if (memcmp( base + s->rva, s->before, s->len )) return "site bytes differ";
+    }
+    *at = 0;
+    return NULL;
+}
+
+static int ios_b3_pool_copy_exists( const char *base )
+{
+    int i;
+    for (i = 0; i < ios_jit_mapping_count; i++)
+        if (ios_jit_mappings[i].pe_base == base && !ios_jit_mappings[i].unmapped) return 1;
+    return 0;
+}
+
+/* Every page holding a site is made writable before any byte is written, so
+ * either all sites are written or none is. A page left writable by a failed
+ * attempt gets its final protection from the section pass that follows. */
+static const char *ios_b3_apply( char *base, const struct ios_b3_build *b, unsigned int *at )
+{
+    unsigned int k;
+
+    for (k = 0; k < b->site_count; k++)
+    {
+        uintptr_t a = (uintptr_t)base + b->site[k].rva;
+        uintptr_t pg = a & ~(uintptr_t)host_page_mask;
+        uintptr_t pe = (a + b->site[k].len + host_page_mask) & ~(uintptr_t)host_page_mask;
+
+        *at = b->site[k].rva;
+        if (mprotect( (void *)pg, pe - pg, PROT_READ | PROT_WRITE )) return "a code page is not writable";
+    }
+    for (k = 0; k < b->site_count; k++)
+        memcpy( base + b->site[k].rva, b->site[k].after, b->site[k].len );
+    *at = 0;
+    return NULL;
+}
+
+static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec,
+                                   SIZE_T total_size, const UNICODE_STRING *nt_name )
+{
+    static int enabled = -1;
+    const struct ios_b3_build *b = NULL;
+    const char *why = NULL;
+    unsigned int k, at = 0;
+    int named = 0;
+
+    if (enabled < 0)
+        enabled = madeira_cfg_bool( "ue-binned3-512", 0 );   /* [binned3-512]: Unreal Engine 5 FMallocBinned3 pools 1 GB -> 512 MB in memory, only for a verified build listed in virtual_ios.c (Subliminal: its 48 GB arena reserve -> 24 GB); the game files are not changed */
+    if (!enabled) return;
+    for (k = 0; k < ARRAY_SIZE(ios_b3_builds) && !b; k++)
+    {
+        if (!ios_b3_builds[k].file || !ios_image_file_is( nt_name, ios_b3_builds[k].file )) continue;
+        named = 1;
+        if (!(why = ios_b3_mismatch( base, total_size, nt, sec, &ios_b3_builds[k], &at ))) b = &ios_b3_builds[k];
+    }
+    if (!named)
+    {
+        if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL))
+            dprintf( 2, "[binned3-512] %s: not patched, no verified build of this executable is listed\n",
+                     debugstr_us(nt_name) );
+        return;
+    }
+    if (!b)
+    {
+        dprintf( 2, "[binned3-512] %s (TimeDateStamp 0x%08x, SizeOfImage 0x%x): not patched, %s (rva 0x%x)\n",
+                 debugstr_us(nt_name), (unsigned int)nt->FileHeader.TimeDateStamp,
+                 (unsigned int)nt->OptionalHeader.SizeOfImage, why, at );
+        return;
+    }
+    if (ios_b3_pool_copy_exists( base ))
+    {
+        dprintf( 2, "[binned3-512] %s: not patched, its pool copy already exists\n", b->title );
+        return;
+    }
+    if ((why = ios_b3_apply( base, b, &at )))
+    {
+        dprintf( 2, "[binned3-512] %s: not patched, %s (rva 0x%x, errno %d)\n", b->title, why, at, errno );
+        return;
+    }
+    dprintf( 2, "[binned3-512] %s at %p: %u sites written in memory (FMallocBinned3 stride 1 GB -> 512 MB); "
+                "its arena reserve should now be 0x%llx instead of 0x%llx (madeira.cfg ue-binned3-512 = 0 turns it off)\n",
+             b->title, base, b->site_count, b->reserve_after, b->reserve_before );
+}
 #endif
 
 /* [fex-vmeta]: madeira.cfg ignore-volatile-metadata = 1 (opt-in). FEX runs an
@@ -26825,6 +27010,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                      debugstr_us(nt_name), ptr, (unsigned long)total_size );
     }
     ios_fft_arena_patch( ptr, nt, sec, total_size, nt_name );   /* ml1299 */
+    ios_binned3_512_patch( ptr, nt, sec, total_size, nt_name );   /* [binned3-512], opt-in, verified builds only */
 #endif
 
     /* set the image protections */
