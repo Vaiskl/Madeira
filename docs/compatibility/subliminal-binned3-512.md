@@ -1,9 +1,12 @@
 # Subliminal (UE 5.8.4): 512 MB Binned3 pool experiment
 
-**Status, 17 December 2026: blocked on evidence. Not tested on a device. No IPA built.**
-A guarded, opt-in loader for an in-memory patch is prepared, with host tests.
-Its build table is **empty**: Subliminal's executable has not been examined, so
-no Subliminal instruction, offset or byte is known. Nothing is pushed.
+**Status, 17 December 2026: complete and approved for Experimental IPA #1.** Every allocator
+reference is verified, and all 12 folded-constant hits are disassembled and ruled out. The patch
+is the 11 sites, unchanged. Not yet pushed or built, because this session had no GitHub write
+access; `push_and_build.sh` in the kit does both. Not tested on a device. The `[binned3-512]` loader now lists one build
+(`Subliminal-Win64-Shipping.exe`, TimeDateStamp `0x44e7c5fb`) with 11 sites read from the probe v2
+report of that executable. The change is opt-in (`ue-binned3-512 = 1` in Subliminal's game config).
+It was not pushed because this session had no GitHub write access.
 
 ## Fixed points (do not change)
 
@@ -104,6 +107,90 @@ Other facts checked:
 - **CI caches:** neither `virtual_ios.c` nor `ConfigCatalog.generated.swift` appears in any
   `hashFiles` cache key in `.github/workflows/build.yml`. Changing them rebuilds no dependency cache.
 
+## Analysis of Subliminal's executable
+
+Source: the probe v2 report of `Subliminal-Win64-Shipping.exe`:
+
+- file SHA-256 `011957ce1fcc21c5571817c4fc796c391bbb3cee9f692a4d9088426b9ba55d10`, 196,189,184 bytes;
+- TimeDateStamp `0x44e7c5fb`, SizeOfImage `0xbf47000`;
+- `.text` at RVA `0x1000`, VirtualSize `0x888848c`, raw size `0x8888600`;
+- no `.bind` section, so no SteamStub wrapper.
+
+The report itself is private and is not committed. All 12 function dumps were disassembled
+(capstone 5.0.7). None of them contains a base relocation.
+
+- **Arena base global:** RVA `0xB14B3C0`. The constructor stores it at `0x131b8ea`.
+  The functions that read it are `0x131e6a0`, `0x131ed50`, `0x131fe90`, `0x132095b` and `0x1320ec0`.
+  Every one of them derives the stride from `1 << bsr(0x7fffffff)`, and no stride or shift is
+  stored anywhere.
+- **Constructor `0x131b7b0`:**
+  - stride = `1 << bsr(0x7fffffff)`, which is `0x40000000`;
+  - the reserve size is `lea rdx,[rax+rax*2]; shl rdx,4` = 48 × stride, passed to `0x14969d0` and
+    stored at `this+0x1a00`;
+  - the same stride sizes every pool's block count and bit tree, in a 12 × 4 unrolled loop and then
+    a 48-iteration loop.
+
+  The total therefore halves with the stride, and **no `shl` changes**. With `0x3fffffff`:
+  `bsr` = 29, stride = `0x20000000`, reserve = `0x600000000` (24 GB).
+
+The 11 sites. Each one is `mov r32, 0x7fffffff` → `0x3fffffff`; only the top byte of the
+immediate changes from `7f` to `3f`.
+
+| RVA | Bytes | Role (from disassembly) |
+|---|---|---|
+| `0x131b88a` | `41 bc ff ff ff 7f` | init: reserve size; first pass of the pool loop |
+| `0x131b9e3` | `41 bc ff ff ff 7f` | init: per-pool block counts (r12 reloaded in the loop) |
+| `0x131bc72` | `b8 ff ff ff 7f` | init: block count of the 4th unrolled pool |
+| `0x131bdd0` | `b8 ff ff ff 7f` | init: per-pool bit trees |
+| `0x131e663` | `b8 ff ff ff 7f` | free: leaf `0x131e660` (no `.pdata`), `(p - base) >> shift`, tail-jumps to `0x131e970` |
+| `0x131e6f0` | `ba ff ff ff 7f` | free bundles: `(p - base) >> shift` and pool base |
+| `0x131ed6d` | `41 bb ff ff ff 7f` | allocation size: `(p - base) >> shift`, `< 48` |
+| `0x13200f6` | `b8 ff ff ff 7f` | alloc: `base + stride * pool` |
+| `0x132093c` | `b8 ff ff ff 7f` | commit: `base + stride * pool` |
+| `0x132099f` | `b8 ff ff ff 7f` | commit: committed-size check |
+| `0x1320ed2` | `b8 ff ff ff 7f` | realloc: `(p - base) >> shift`, `< 48` |
+
+Rejected candidates:
+
+- `0x242e301` and `0x7e1a11a` are int32 clamps: rax is overwritten before the `bsr`.
+- `0x2295120` is far from the Binned3 code; its `bsr` is 196 bytes later, on a different value.
+
+None of the three references the arena globals.
+
+**Completeness (xref probe report, same file SHA-256).**
+
+- **Arena base `0xB14B3C0`:** the whole executable has exactly 10 RIP-relative references to it.
+  - Two are in the constructor: one stores the base, the other is the `cmp` on the r12 path.
+  - The other eight are in the leaf, free-bundles (2), allocation size, alloc, commit (2) and realloc.
+  - Every one of those computes its shift or stride from a patched site in the same function.
+- **Instance `0xB14B3B8`:** written only by the constructor.
+- **Leaf `0x131e660–0x131e695`:** disassembled in full. It is `mov r9,rcx; mov eax,0x7fffffff;
+  bsr; …; sub r8,[base]; shr r8,cl; jmp 0x131e970`, which is pointer → pool on the free path.
+  It is now verified by the SHA-256 of all 0x35 bytes.
+- **Callee `0x131e970`:** receives the pool index. It neither reads the base nor contains the stride
+  idiom.
+- **The Binned3 cluster (`0x1310000–0x1340000`):** has no `shr` or `shl r64,30` and no `0x3fffffff`.
+- **Folded-constant hits (xref probe v1.1; all 18 dumps disassembled):**
+  - The 12 `00 00 00 40` hits in 10 functions are **all false positives**. Each is the trailing
+    zero bytes of one instruction followed by the `0x40` REX prefix of the next.
+  - The trailing bytes come from: displacement `0x80`/`0x8c`/`0xa0` (5 hits), a multi-byte `nop` (4),
+    a `jmp`/`je` rel32 (2), `mov eax,1` (1) and `mov qword [rbx+0x48],0` (1).
+  - The REX prefixes belong to `mov byte [..],dil`, `test bpl,…`, `movzx …,dil/bpl` and similar.
+  - No instruction in the 18 functions has an operand of `0x40000000` or `0x3fffffff`, or a shift by 30.
+  - `0x1330a80` ends in a switch table at `0x1331430` that a linear disassembler reads as data; its
+    hit lies before the table.
+  - No change to the patch is needed.
+
+**Verification of the entry.** The entry is generated from the report by a script.
+
+- The table lint passes.
+- A local end-to-end check rebuilt a sparse 0xbf47000-byte image from the report's bytes at their
+  RVAs and ran the production C functions with the production table:
+  - exactly 11 bytes changed (`7f → 3f`);
+  - with one byte flipped inside the constructor, the patch was refused and nothing changed.
+
+That check uses the private report, so it is not in the repository.
+
 ## The prepared change (local branch, not pushed)
 
 `[binned3-512]` in `virtual_ios.c`, read through the madeira.cfg key **`ue-binned3-512`**
@@ -144,42 +231,39 @@ macOS, Xcode or Swift. The new test passes.
 
 ## Exactly what is needed next
 
-**From the owner (one of these):**
+1. **Done:** the 12 folded-constant hits are disassembled and ruled out (see above). This was
+   the earlier step: On Windows, put
+   `subliminal_xref_probe.py` next to `subliminal_allocator_probe_v2.py` and run:
+   `py -3 .\subliminal_xref_probe.py "<path>\Subliminal-Win64-Shipping.exe" --out .\subliminal_xref_report.json`.
+   Then share the JSON privately.
+   (v1.1 dumps every function that contains a folded hit).
+   - **Expected:** none of the hits feeds a pool size, a pool address or a pointer → pool shift
+     (for example float `2.0f`, an API flag, or a size limit unrelated to the arena).
+   - **Anything else** is a site the table is missing. Add it before building.
+2. **Push and build** (needs write access; `push_and_build.sh` in the kit does these steps with checks):
+   ```
+   git checkout codex/subliminal-ue58-experiment      # must still be at 3e57110
+   git am 0001-*.patch 0002-*.patch
+   python3 tests/host/check-binned3-512.py           # PASS
+   git push origin codex/subliminal-ue58-experiment   # this branch does not trigger CI
+   gh workflow run build.yml --ref codex/subliminal-ue58-experiment   # the one manual build
+   ```
+   Record the SHA, run URL, artifact and expiry.
+3. **On the device:**
+   - **Subliminal**, with `ue-binned3-512 = 1` in its game config only:
+     - expect `[binned3-512] Subliminal-Win64-Shipping.exe (UE 5.8.4) at …: 11 sites written`;
+     - then a reserve of `0x600000000` that succeeds, where `0xc00000000` failed before;
+     - no `c0000019` commit outside it, and no "unrecognized small block" or "unrecognized pointer"
+       assert.
 
-1. *Preferred:* the `Subliminal-Win64-Shipping.exe` file itself, from the installed copy. In a
-   Steam layout it is typically under `…\steamapps\common\<game folder>\<Project>\Binaries\Win64\`.
-   Share it privately in a chat. Do not commit it.
-2. *Or:* the v2 report:
-   `py -3 subliminal_allocator_probe_v2.py "<path>\Subliminal-Win64-Shipping.exe" --out subliminal_allocator_report_v2.json`.
-   Share the JSON privately. If it prints the `.bind` warning, say so. The executable will then be
-   needed after decryption, which is a separate step and is not covered here.
-
-**For the engineer:**
-
-1. Disassemble every reported function (for example with capstone or IDA). Identify each Binned3
-   consumer of the stride: arena init (reserve size), per-pool base, alloc, commit and decommit,
-   pointer → pool (`PoolIndexFromPtr`), free, realloc and `GetAllocationSize`, and any trim or
-   validation path. Prove for each site that the constant reaches the stride and nothing else.
-   Check whether the total is derived (no `shl` change) or folded.
-2. Confirm that nothing else keeps a 1 GB assumption, such as an object field written once and
-   read elsewhere, or `shr r,30`.
-3. Fill one `ios_b3_builds` entry: identity from the PE header; verified ranges chosen to contain
-   **no base relocations** (the v2 report lists them per function). Madeira maps images away from
-   their preferred base, so a relocated byte differs on every load. Hash each range from the file
-   (equal to the loaded bytes when relocation-free), and give each site its full instruction bytes
-   before and after.
-   Run `python3 tests/host/check-binned3-512.py`.
-4. Push to `codex/subliminal-ue58-experiment` only. Run **one** manual `workflow_dispatch` on that
-   branch. Record the SHA, run URL, artifact name and expiry.
-5. On the device:
-   - **Subliminal** (`ue-binned3-512 = 1` in its game config only): expect a `[binned3-512] … sites
-     written` line, then a successful `0x600000000` reserve. No commit may fall outside it. Record
-     the next blocking error, if any.
-   - **Dreamcore** (key unset): startup must match Build #6.
+     A `not patched, <reason>` line means the guard refused: wrong build, or bytes differ.
+     Record the next blocking error, if any.
+   - **Dreamcore**, with the key unset: no `[binned3-512]` line, and startup the same as Build #6.
    - Keep Build #6 installed or restorable.
 
 **Risks still open:**
 
 - each size class gets only 512 MB of address space, so a size class that grows past that fails;
-- a Steam update changes `TimeDateStamp`, and the patch then turns itself off and logs why;
+- a Steam update changes `TimeDateStamp`, and the patch then turns itself off and logs why
+  (`another build`); the sites must then be read again from the new executable;
 - shipping builds may ignore `-binnedmalloc2`; it is worth one cheap try, but do not rely on it.
