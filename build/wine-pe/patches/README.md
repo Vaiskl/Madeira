@@ -1,0 +1,40 @@
+# Wine PE source patches
+
+Changes this repository makes to the `wine` submodule's PE (Windows-side)
+sources without moving the pin. `build/wine-pe/source-patches.sh` applies them
+before the ARM64EC and aarch64 farms are built (`build/windows-runtime/build.sh`,
+or `build-modules.sh` run on its own) and restores the submodule's files when
+the build ends. A patch that no longer applies to the pinned Wine stops the
+build; refresh it against the new pin.
+
+The unix-side half of a change lives in `build/ntdll-unix/patches/`, applied by
+`build/ntdll-unix/build.sh` to its `obj/` copy of the file.
+
+## 0001-cryptbase-steam-rng.patch (with ntdll-unix 0001)
+
+Steam's `tier0_s64.dll` asserts `src\tier0\platform.cpp (1026) : bRtlGenRandomOK`
+and exits ("Fatal assert; application exiting", then the
+steamerrorreporter64.exe spawn) when `RtlGenRandom`
+(`advapi32!SystemFunction036` → `cryptbase`) fails. It did, in every
+Steam-initialising process: Forza Horizon 5's `dockhost.exe` and Dreamcore's
+game executable, on Nightly 0.2.180 and 0.2.212 alike. The same failure shows
+as `fixme:bcrypt:BCryptGenRandom called with unsupported parameters, returning
+error` and as all-zero GUIDs from `UuidCreate` (Unreal's
+`Session CrashGUID > UECC-Windows-000000004000000000000080000000`).
+
+cryptbase gets its bytes from `NtQuerySystemInformation(SystemInterruptInformation)`
+with a buffer sized from its own `PEB->NumberOfProcessors`; ntdll's unix side
+refused any buffer smaller than the processor count of the *session* `peb`
+global with `STATUS_INFO_LENGTH_MISMATCH`. Madeira runs several Windows
+processes in one host process (cloned child PEBs, a global that drifts to the
+newest child), and a per-game "CPU cores reported" value (`MADEIRA_CPU_COUNT`)
+makes the counts differ, so the buffer could be too small and every random
+call failed.
+
+- cryptbase: never asks with a zero length, retries once with the length ntdll
+  reports, logs an `err` line naming status and counts if it still fails, and
+  consumes only the bytes ntdll says it filled.
+- ntdll unix: sizes from the calling thread's PEB, fills a shorter whole-entry
+  buffer instead of failing it, uses `arc4random_buf` on Apple (it cannot fail;
+  `/dev/urandom` failures were silent), and prints one `[steam-rng]` line the
+  first time the sizes disagree.

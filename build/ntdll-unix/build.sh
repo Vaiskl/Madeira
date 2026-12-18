@@ -279,6 +279,22 @@ for src in $WINE_SRC/dlls/ntdll/unix/*.c; do
             # given for the thread's name; with the variable unset it passes through.
             compile_one "$OBJ_DIR/sync_ios.c" "sync" -Dpthread_set_qos_class_self_np=madeira_guest_qos_self
             ;;
+        system)
+            # steam-rng: SystemInterruptInformation (cryptbase's RtlGenRandom
+            # source) sized from the calling thread's PEB and never failed for
+            # a whole-entry buffer; get_random through arc4random_buf.
+            # patches/README.md. Same copy-to-obj scheme as sync above; the
+            # build fails if a patch no longer applies to the pinned Wine.
+            cp "$src" "$OBJ_DIR/system_ios.c"
+            for p in "$BUILD_DIR"/patches/*.patch; do
+                patch -s -F0 -N "$OBJ_DIR/system_ios.c" < "$p" || { echo "  system: $(basename "$p") did not apply"; exit 1; }
+            done
+            perl -0pi -e 's{"\.\./\.\./\.\./\.\./build/madeira_cfg\.h"}{"'"$REPO_ROOT"'/build/madeira_cfg.h"}' "$OBJ_DIR/system_ios.c"
+            if ! grep -q 'steam-rng' "$OBJ_DIR/system_ios.c" || grep -q '"\.\./\.\./\.\./\.\./build/madeira_cfg\.h"' "$OBJ_DIR/system_ios.c"; then
+                echo "  system: steam-rng patch or madeira_cfg.h include fixup missing"; exit 1
+            fi
+            compile_one "$OBJ_DIR/system_ios.c" "system"
+            ;;
         *)
             compile_one "$src" "$name"
             ;;

@@ -139,10 +139,19 @@ mkdir -p "$B/dlls/stdole2.tlb"
 # UNDELAY=0 keeps the delay imports.
 undelayed=()
 backup="$(mktemp -d)"
+# Wine PE source patches (patches/README.md): applied here when this script is
+# run on its own, and reverted when it ends; build/windows-runtime/build.sh
+# applies them for its whole run and sets MADEIRA_WINE_PE_PATCHES=applied.
+own_patches=0
+if [ "${MADEIRA_WINE_PE_PATCHES:-}" != applied ] && [ -f "$R/build/wine-pe/source-patches.sh" ]; then
+    bash "$R/build/wine-pe/source-patches.sh" apply
+    own_patches=1
+fi
 restore_makefiles() {
     local m
     for m in "${undelayed[@]+"${undelayed[@]}"}"; do cp "$backup/$m" "$R/wine/dlls/$m/Makefile.in"; done
     rm -rf "$backup"
+    [ "$own_patches" = 0 ] || bash "$R/build/wine-pe/source-patches.sh" revert
 }
 trap restore_makefiles EXIT
 in_farm() { [ -n "$(find "$DEST" -maxdepth 1 -iname "$1.dll" 2>/dev/null)" ]; }

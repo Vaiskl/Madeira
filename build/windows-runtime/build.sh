@@ -7,6 +7,12 @@ TC="$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
 export PATH="$TC:$PATH"
 export JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
 bash "$R/tools/build/build-wine.sh"
+# This repository's Wine PE source changes (build/wine-pe/patches/README.md) go
+# into both farms below (ARM64EC through build-modules.sh, aarch64 through
+# targets.py); the submodule's files are restored when this script ends.
+bash "$R/build/wine-pe/source-patches.sh" apply
+trap 'bash "$R/build/wine-pe/source-patches.sh" revert' EXIT
+export MADEIRA_WINE_PE_PATCHES=applied
 modules=()
 while IFS= read -r name; do
     [ "$name" = ntdll ] || modules+=("$name")
