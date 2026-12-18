@@ -26231,6 +26231,163 @@ static void ios_ignore_volatile_metadata( char *base, SIZE_T total_size, IMAGE_N
  * Map an executable (PE format) image into an existing view.
  * virtual_mutex must be held by caller.
  */
+#ifdef WINE_IOS
+/* [image-peek] (env MADEIRA_IMAGE_PEEK = name[:rva,rva,...]; off by default):
+ * a read-only diagnostic for programs that run code which is not what their
+ * file holds (packers, anti-tamper that decrypts at start). For an image whose
+ * path contains `name` (ASCII, any case) it logs, once per map and before any
+ * guest code can run: the entry point, every section header, the TLS callback
+ * list, and for the entry point, each TLS callback and each listed RVA the
+ * first 16 bytes read from the FILE (pread on the image's fd) next to the
+ * bytes as MAPPED (after relocation). Comparing these with the bytes a later
+ * fault prints ([rsp-trunc] x86 @rip) tells whether code was encrypted on disk
+ * or changed at run time. Example, Forza Horizon 5's c000001d at RVA 0x57331d8:
+ *   env.MADEIRA_IMAGE_PEEK = forzahorizon5.exe:57331d8,572d0f0 */
+static inline char ios_image_peek_lower( unsigned int c )
+{
+    return (char)((c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c);
+}
+
+static void ios_image_peek_hex( char *out, size_t outsz, const unsigned char *b, size_t n )
+{
+    size_t i, o = 0;
+
+    out[0] = 0;
+    for (i = 0; i < n && o + 4 < outsz; i++)
+        o += snprintf( out + o, outsz - o, i ? " %02x" : "%02x", b[i] );
+}
+
+static const IMAGE_SECTION_HEADER *ios_image_peek_section( const IMAGE_NT_HEADERS *nt,
+                                                           const IMAGE_SECTION_HEADER *sec, DWORD rva )
+{
+    unsigned int i;
+
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        DWORD span = max( sec[i].Misc.VirtualSize, sec[i].SizeOfRawData );
+        if (rva >= sec[i].VirtualAddress && rva - sec[i].VirtualAddress < span) return &sec[i];
+    }
+    return NULL;
+}
+
+static void ios_image_peek_one( const char *what, DWORD rva, const char *base, SIZE_T total_size,
+                                const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec, int fd )
+{
+    const IMAGE_SECTION_HEADER *s = ios_image_peek_section( nt, sec, rva );
+    unsigned char filebuf[16], mapbuf[16];
+    char filehex[64] = "(not in the file: zero-filled or outside every section)", maphex[64] = "(outside the view)";
+    char name[9] = "?";
+
+    if (s)
+    {
+        memcpy( name, s->Name, 8 );
+        name[8] = 0;
+        if (rva - s->VirtualAddress < s->SizeOfRawData && s->PointerToRawData)
+        {
+            off_t off = (off_t)s->PointerToRawData + (rva - s->VirtualAddress);
+            ssize_t got = pread( fd, filebuf, sizeof(filebuf), off );
+            if (got > 0) ios_image_peek_hex( filehex, sizeof(filehex), filebuf, (size_t)got );
+            else snprintf( filehex, sizeof(filehex), "(pread at %#llx failed: errno %d)",
+                           (unsigned long long)off, errno );
+        }
+    }
+    if ((SIZE_T)rva + sizeof(mapbuf) <= total_size)
+    {
+        memcpy( mapbuf, base + rva, sizeof(mapbuf) );
+        ios_image_peek_hex( maphex, sizeof(maphex), mapbuf, sizeof(mapbuf) );
+    }
+    dprintf( 2, "[image-peek]   %-9s rva=%#x in %-8s file: %s\n", what, (unsigned int)rva, name, filehex );
+    dprintf( 2, "[image-peek]   %-9s rva=%#x          mapped: %s%s\n", what, (unsigned int)rva, maphex,
+             s && strcmp( filehex, maphex ) ? "   <-- differs from the file (relocation or change)" : "" );
+}
+
+static void ios_image_peek( const char *base, SIZE_T total_size, const IMAGE_NT_HEADERS *nt,
+                            const IMAGE_SECTION_HEADER *sec, int fd, const UNICODE_STRING *nt_name )
+{
+    const char *spec = getenv( "MADEIRA_IMAGE_PEEK" );
+    char want[128], path[512];
+    const char *colon, *p;
+    size_t n, i;
+    unsigned int k;
+
+    if (!spec || !*spec || !nt_name || !nt_name->Buffer) return;
+    colon = strchr( spec, ':' );
+    n = colon ? (size_t)(colon - spec) : strlen( spec );
+    if (!n || n >= sizeof(want)) return;
+    for (i = 0; i < n; i++) want[i] = ios_image_peek_lower( (unsigned char)spec[i] );
+    want[n] = 0;
+    n = min( (size_t)(nt_name->Length / sizeof(WCHAR)), sizeof(path) - 1 );
+    for (i = 0; i < n; i++)
+    {
+        WCHAR c = nt_name->Buffer[i];
+        path[i] = c < 0x80 ? ios_image_peek_lower( c ) : '?';
+    }
+    path[n] = 0;
+    if (!strstr( path, want )) return;
+
+    dprintf( 2, "[image-peek] %s at %p+%#lx: machine %#x, %u sections, entry rva %#x, ImageBase %#llx, "
+                "DllCharacteristics %#x, file fd %d (MADEIRA_IMAGE_PEEK)\n",
+             path, base, (unsigned long)total_size, (unsigned int)nt->FileHeader.Machine,
+             (unsigned int)nt->FileHeader.NumberOfSections, (unsigned int)nt->OptionalHeader.AddressOfEntryPoint,
+             (unsigned long long)nt->OptionalHeader.ImageBase,
+             (unsigned int)nt->OptionalHeader.DllCharacteristics, fd );
+    for (k = 0; k < nt->FileHeader.NumberOfSections; k++)
+    {
+        char name[9];
+        memcpy( name, sec[k].Name, 8 );
+        name[8] = 0;
+        dprintf( 2, "[image-peek]   section %-8s va=%#010x vsize=%#010x raw=%#010x rawsize=%#010x flags=%#010x\n",
+                 name, (unsigned int)sec[k].VirtualAddress, (unsigned int)sec[k].Misc.VirtualSize,
+                 (unsigned int)sec[k].PointerToRawData, (unsigned int)sec[k].SizeOfRawData,
+                 (unsigned int)sec[k].Characteristics );
+    }
+    if (nt->OptionalHeader.AddressOfEntryPoint)
+        ios_image_peek_one( "entry", nt->OptionalHeader.AddressOfEntryPoint, base, total_size, nt, sec, fd );
+
+    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+        nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS)
+    {
+        const IMAGE_NT_HEADERS64 *nt64 = (const IMAGE_NT_HEADERS64 *)nt;
+        const IMAGE_DATA_DIRECTORY *d = &nt64->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+
+        if (d->VirtualAddress && d->Size >= sizeof(IMAGE_TLS_DIRECTORY64) &&
+            (SIZE_T)d->VirtualAddress + sizeof(IMAGE_TLS_DIRECTORY64) <= total_size)
+        {
+            const IMAGE_TLS_DIRECTORY64 *tls = (const IMAGE_TLS_DIRECTORY64 *)(base + d->VirtualAddress);
+            ULONGLONG cbva = tls->AddressOfCallBacks;
+            ULONGLONG cbrva = cbva - (ULONGLONG)(ULONG_PTR)base;
+
+            dprintf( 2, "[image-peek]   tls dir rva=%#x callbacks va=%#llx (rva %#llx)\n",
+                     (unsigned int)d->VirtualAddress, (unsigned long long)cbva, (unsigned long long)cbrva );
+            if (cbva && cbrva < total_size)
+            {
+                for (k = 0; k < 8 && cbrva + (k + 1) * sizeof(ULONGLONG) <= total_size; k++)
+                {
+                    ULONGLONG cb = ((const ULONGLONG *)(base + cbrva))[k];
+                    ULONGLONG rva = cb - (ULONGLONG)(ULONG_PTR)base;
+                    char what[16];
+
+                    if (!cb) break;
+                    snprintf( what, sizeof(what), "tls-cb%u", k );
+                    if (rva < total_size) ios_image_peek_one( what, (DWORD)rva, base, total_size, nt, sec, fd );
+                    else dprintf( 2, "[image-peek]   %s va=%#llx is outside the image\n", what,
+                                  (unsigned long long)cb );
+                }
+            }
+        }
+    }
+
+    for (p = colon ? colon + 1 : NULL; p && *p; )
+    {
+        char *end;
+        unsigned long rva = strtoul( p, &end, 16 );
+        if (end == p) break;
+        ios_image_peek_one( "rva", (DWORD)rva, base, total_size, nt, sec, fd );
+        p = (*end == ',') ? end + 1 : NULL;
+    }
+}
+#endif
+
 static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
                                      struct pe_image_info *image_info, USHORT machine,
                                      int shared_fd, BOOL removable )
@@ -26648,6 +26805,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     ios_sc_render_handler_patch( ptr, total_size, nt, sec, nt_name );
     /* [fex-vmeta], likewise (opt-in, ignore-volatile-metadata). */
     ios_ignore_volatile_metadata( ptr, total_size, nt, (ULONG_PTR)image_info->base, nt_name );
+    /* [image-peek]: opt-in, read-only; sections are mapped and relocated here. */
+    ios_image_peek( ptr, total_size, nt, sec, fd, nt_name );
 
     /* madeira-bcd [x64-image]: decided before any protection is set, so both
      * the section pass and the eager copy loop below see the mark (see

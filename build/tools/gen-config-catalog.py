@@ -493,6 +493,8 @@ OVERLAY = {
                         "processes only. Does not shrink live buffers or the pool-low-margin."},
     "env.MADEIRA_IMAGE_PATCH_TRACE": {"category": "Debugging / logs", "title": "DLL code patch trace", "kind": "bool", "default": "0",
                 "note": "1 logs up to 64 successful 1–16 byte executable-image protection requests and their PE/pool bytes. Read-only, owner-aware diagnostics; does not alter hooks or code."},
+    "env.MADEIRA_IMAGE_PEEK": {"category": "Debugging / logs", "title": "Image file vs mapped bytes (one program)", "kind": "text", "default": "",
+                "note": "Off by default. name[:rva,rva,...] (hex RVAs): for an image whose path contains name (any case), logs [image-peek] lines when it is mapped, before its code runs: entry point, section headers, TLS callbacks, and 16 bytes at each of those and at each listed RVA, read from the file and as mapped. Read-only; for programs whose code differs from their file (packers, anti-tamper). Example: forzahorizon5.exe:57331d8,572d0f0"},
     "env.MADEIRA_MOUSE_ROUTING": {"title": "Mouse routing and pointer-lock fixes",
         "note": "Default on. 0 restores the previous desktop cursor routing, mouse button callbacks, surface-touch handling and key-window-only pointer lock. Keyboard input and manual Ctrl+Alt+P remain available. Fully restart Madeira after changing this switch."},
     "donor-pool-mb": {"category": "Memory & JIT pool", "title": "Donor pool size", "kind": "choice",
