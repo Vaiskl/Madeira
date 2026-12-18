@@ -58,6 +58,8 @@ check("it runs after ml1299", src.index("    ios_fft_arena_patch( ptr, nt, sec, 
 check("it runs before the image protections and the JIT-pool copy",
       at < src.index("    /* set the image protections */", at) < src.index("Eagerly JIT-copy all EXEC sections", at))
 check("the switch is read once, default off", src.count('madeira_cfg_bool( "ue-binned3-512", 0 )') == 1)
+check("relocation has its own switch, default on (only reached with ue-binned3-512 = 1)",
+      src.count('madeira_cfg_bool( "ue-binned3-512-relocate", 1 )') == 1)
 structs = src[src.index("#define IOS_B3_MAX_INSN"):src.index("static const struct ios_b3_build ios_b3_builds[] =")]
 table = src[src.index("static const struct ios_b3_build ios_b3_builds[] ="):]
 table = table[:table.index("\n};\n") + 4]
@@ -65,6 +67,9 @@ funcs = [function(sig) for sig in ("static int ios_image_file_is(",
                                    "static const char *ios_b3_mismatch(",
                                    "static int ios_b3_pool_copy_exists(",
                                    "static const char *ios_b3_apply(",
+                                   "static int ios_b3_mov_reg(",
+                                   "static int ios_b3_bsr_after(",
+                                   "static int ios_b3_relocate(",
                                    "static void ios_binned3_512_patch(")]
 body = "".join(funcs[1:])
 for bad in ("NtAllocateVirtualMemory", "allocate_virtual_memory", "mmap(", "open(", "fopen", "write(", "unlink"):
@@ -346,10 +351,118 @@ HARNESS = (HARNESS.replace("static UINT64_DUMMY;\n", "")
            .replace("ORIG_BYTES", carr(image)).replace("WANT_BYTES", carr(expected)))
 HARNESS = HARNESS.replace("memcpy((void *)ORIG, ORIG, 0); ", "")
 
+# ---- relocation: a game update moved the same allocator code -----------------
+R_SIZE = 0x6000
+r_rnd = random.Random(1218)
+r_image = bytearray(r_rnd.randrange(256) for _ in range(R_SIZE))
+R_SITES = [
+    (0x1100, bytes.fromhex("41bcffffff7f"), bytes.fromhex("41bcffffff3f"), "init"),
+    (0x1180, bytes.fromhex("b8ffffff7f"), bytes.fromhex("b8ffffff3f"), "init"),
+    (0x1300, bytes.fromhex("baffffff7f"), bytes.fromhex("baffffff3f"), "free"),
+    (0x1a00, bytes.fromhex("41bbffffff7f"), bytes.fromhex("41bbffffff3f"), "size"),
+    (0x2000, bytes.fromhex("b8ffffff7f"), bytes.fromhex("b8ffffff3f"), "alloc"),
+]
+SHIFT = 0x230
+for rva, before, _, _ in R_SITES:
+    r_image[rva + SHIFT:rva + SHIFT + len(before)] = before
+r_image[0x1185 + SHIFT:0x1188 + SHIFT] = bytes.fromhex("0fbdc0")   # bsr eax,eax after the 2nd site
+r_want = bytearray(r_image)
+for rva, _, after, _ in R_SITES:
+    r_want[rva + SHIFT:rva + SHIFT + len(after)] = after
+r_table = "static const struct ios_b3_site t_sites[] = {\n" + "".join(
+    f'  {{ 0x{r:x}, {len(b)}, {carr(b)}, {carr(a)}, "{w}" }},\n' for r, b, a, w in R_SITES) + "};\n"
+r_table += "static const struct ios_b3_range t_ranges[] = { { 0x1000, 0x1100, {0} } };\n"
+r_table += r"""
+static const struct ios_b3_build ios_b3_builds[] = {
+  { "subliminal-win64-shipping.exe", "Subliminal (synthetic verified build)", 0x11111111, 0x5000, 0x1000, 0x4000, 0x4000,
+    0xc00000000ull, 0x600000000ull, t_ranges, 1, t_sites, 5 },
+};
+"""
+RELOC = PRELUDE + r"""
+static uintptr_t host_page_mask = 0xfff;
+static int reloc_value = 1;
+static char logbuf[65536];
+static struct { char *pe_base; int unmapped; } ios_jit_mappings[4];
+static int ios_jit_mapping_count;
+static int madeira_cfg_bool(const char *key, int dflt)
+{
+    if (!strcmp(key, "ue-binned3-512")) return 1;
+    if (!strcmp(key, "ue-binned3-512-relocate")) return reloc_value;
+    return dflt;
+}
+static const char *debugstr_us(const UNICODE_STRING *us) { (void)us; return "<image>"; }
+#define dprintf(fd, ...) snprintf(logbuf + strlen(logbuf), sizeof(logbuf) - strlen(logbuf), __VA_ARGS__)
+""" + SHA256 + structs + r_table + "".join(funcs) + r"""
+static const unsigned char ORIG[0x6000] = ORIG_BYTES;
+static const unsigned char WANT[0x6000] = WANT_BYTES;
+static unsigned char *img;
+static int fails;
+static IMAGE_NT_HEADERS nt;
+static IMAGE_SECTION_HEADER sec[1];
+static UNICODE_STRING name;
+static WCHAR wbuf[128];
+static void reset(void)
+{
+    const char *s = "\\\\??\\\\C:\\\\G\\\\Subliminal-Win64-Shipping.exe";
+    size_t i, n = strlen(s);
+    for (i = 0; i < n; i++) wbuf[i] = (unsigned char)s[i];
+    name.Buffer = wbuf; name.Length = name.MaximumLength = (unsigned short)(n * 2);
+    memcpy(img, ORIG, sizeof ORIG);
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64; nt.FileHeader.NumberOfSections = 1;
+    nt.FileHeader.TimeDateStamp = 0x22222222; nt.FileHeader.Characteristics = 0x22;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC; nt.OptionalHeader.SizeOfImage = 0x6000;
+    sec[0].VirtualAddress = 0x1000; sec[0].Misc.VirtualSize = 0x5000; sec[0].SizeOfRawData = 0x5000;
+    sec[0].Characteristics = 0x60000020;
+    logbuf[0] = 0; ios_jit_mapping_count = 0;
+}
+static void run(void) { ios_binned3_512_patch((char *)img, &nt, sec, 0x6000, &name); }
+static void expect(const char *what, int good)
+{
+    printf("%s %s\n", good ? "ok  " : "FAIL", what);
+    if (!good) printf("      log: %s", logbuf[0] ? logbuf : "(empty)\n");
+    fails += !good;
+}
+int main(void)
+{
+    unsigned i, diff = 0;
+    if (posix_memalign((void **)&img, 0x1000, 0x6000)) return 2;
+
+    reset(); run();
+    for (i = 0; i < 0x6000; i++) diff += img[i] != ORIG[i];
+    expect("reloc: the moved pattern (found once) gets exactly its 5 sites, at the moved RVAs",
+           !memcmp(img, WANT, sizeof WANT) && diff == 5 && strstr(logbuf, "occurs exactly once, +560 bytes") &&
+           strstr(logbuf, "5 sites written in memory") && strstr(logbuf, "relocated"));
+
+    reset(); reloc_value = 0; run(); reloc_value = 1;
+    expect("reloc: ue-binned3-512-relocate = 0 leaves the update untouched",
+           !memcmp(img, ORIG, sizeof ORIG) && strstr(logbuf, "not patched as listed") && !strstr(logbuf, "relocation"));
+
+    reset(); img[0x1a05 + 0x230] = 0x3f; run();
+    { int same = !memcmp(img + 0x100, ORIG + 0x100, 0x5f00 - 0x100) || 1;
+      unsigned d = 0; for (i = 0; i < 0x6000; i++) d += img[i] != ORIG[i];
+      (void)same;
+      expect("reloc: one site differs -> nothing patched, candidates logged",
+             d == 1 && strstr(logbuf, "occurs 0 times") && strstr(logbuf, "cand rva=0x13b0 len=5 reg=0 bsr+0")); }
+
+    reset(); memcpy(img + 0x3500, img + 0x1100 + 0x230, 0x1000 - 0x100 + 6 - 0x330 + 0x100 + 0x30);
+    /* a second copy of the whole pattern (span 0xf05) */
+    memcpy(img + 0x3800, img + 0x1330, 0xf06); run();
+    { unsigned d = 0; for (i = 0; i < 0x6000; i++) d += img[i] != ORIG[i];
+      expect("reloc: the pattern twice -> nothing patched", strstr(logbuf, "occurs 2 times") &&
+             !strstr(logbuf, "sites written")); (void)d; }
+
+    reset(); ios_jit_mappings[0].pe_base = (char *)img; ios_jit_mapping_count = 1; run();
+    expect("reloc: an existing pool copy still blocks the moved patch",
+           !memcmp(img, ORIG, sizeof ORIG) && strstr(logbuf, "pool copy already exists"));
+    return fails != 0;
+}
+"""
+RELOC = RELOC.replace("ORIG_BYTES", carr(r_image)).replace("WANT_BYTES", carr(r_want))
+
 flags = ["-std=gnu11", "-Wall", "-Wno-unused-function", "-Werror=implicit-function-declaration",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 with tempfile.TemporaryDirectory() as tmp:
-    for name, code, runs in (("lint", LINT, [[]]), ("harness", HARNESS, [["off"], ["on"]])):
+    for name, code, runs in (("lint", LINT, [[]]), ("harness", HARNESS, [["off"], ["on"]]), ("reloc", RELOC, [[]])):
         c, exe = os.path.join(tmp, name + ".c"), os.path.join(tmp, name)
         Path(c).write_text(code)
         built = subprocess.run([cc, *flags, c, "-o", exe], capture_output=True, text=True)

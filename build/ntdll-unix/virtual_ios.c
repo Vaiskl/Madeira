@@ -26372,6 +26372,122 @@ static const char *ios_b3_apply( char *base, const struct ios_b3_build *b, unsig
     return NULL;
 }
 
+/* [binned3-512] relocation (madeira.cfg ue-binned3-512-relocate, default 1;
+ * only reached with ue-binned3-512 = 1, for a listed file name whose
+ * TimeDateStamp / SizeOfImage no longer match, i.e. a game update).
+ *
+ * A game update usually leaves the engine's allocator code as it was and only
+ * moves it. The listed sites are exact instructions at fixed distances from
+ * each other (Subliminal: 11 of them spread over 0x5648 bytes of FMallocBinned3
+ * code). This looks for that whole rigid pattern in the new build's executable
+ * sections: every site's exact original bytes at its original distance from
+ * the first. It patches only when the pattern occurs EXACTLY ONCE; a partial or
+ * repeated match patches nothing. Eleven 5- and 6-byte instructions at fixed
+ * offsets do not line up by chance, so a unique match is the same code. When
+ * there is no unique match, every `mov r32, 0x7fffffff` followed within 256
+ * bytes by a bsr/lzcnt of the same register is logged with its bytes, so the
+ * new build's table can be written from the log. */
+static int ios_b3_mov_reg( const unsigned char *p, unsigned int *len )
+{
+    if (p[0] == 0x41 && p[1] >= 0xb8 && p[1] <= 0xbf &&
+        p[2] == 0xff && p[3] == 0xff && p[4] == 0xff && p[5] == 0x7f) { *len = 6; return 8 + p[1] - 0xb8; }
+    if (p[0] >= 0xb8 && p[0] <= 0xbf &&
+        p[1] == 0xff && p[2] == 0xff && p[3] == 0xff && p[4] == 0x7f) { *len = 5; return p[0] - 0xb8; }
+    return -1;
+}
+
+/* Distance from p to the first bsr / lzcnt (register form) whose source is
+ * `reg`, within `span` bytes; -1 if none. A byte scan, not a decoder, like the
+ * probe that found the original sites: candidates are for the log only. */
+static int ios_b3_bsr_after( const unsigned char *p, size_t span, int reg )
+{
+    size_t i;
+
+    for (i = 0; i + 4 <= span; i++)
+    {
+        size_t o = i;
+        unsigned int rex = 0;
+
+        if (p[o] == 0xf3) o++;                                  /* lzcnt */
+        if ((p[o] & 0xf0) == 0x40) rex = p[o++];
+        if (p[o] == 0x0f && p[o + 1] == 0xbd)
+        {
+            unsigned int modrm = p[o + 2];
+            if ((modrm >> 6) == 3 && (int)((modrm & 7) | ((rex & 1) << 3)) == reg) return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int ios_b3_relocate( const char *base, SIZE_T total_size, const IMAGE_NT_HEADERS *nt,
+                            const IMAGE_SECTION_HEADER *sec, const struct ios_b3_build *b,
+                            struct ios_b3_site *out, long long *delta_out )
+{
+    const unsigned char *img = (const unsigned char *)base;
+    unsigned int s, k, matches = 0, first_hit = 0, logged = 0;
+    long long delta = 0;
+    unsigned int span = b->site[b->site_count - 1].rva + b->site[b->site_count - 1].len - b->site[0].rva;
+
+    if (b->site_count < 4 || b->site_count > 64) return 0;
+    for (s = 0; s < nt->FileHeader.NumberOfSections; s++)
+    {
+        unsigned int lo = sec[s].VirtualAddress, i;
+        unsigned int n = sec[s].Misc.VirtualSize < sec[s].SizeOfRawData ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
+
+        if (!(sec[s].Characteristics & IMAGE_SCN_MEM_EXECUTE) || !n || lo >= total_size) continue;
+        if (n > total_size - lo) n = total_size - lo;
+        if (n < span) continue;
+        for (i = lo; i + span <= lo + n; i++)
+        {
+            if (img[i] != b->site[0].before[0] || memcmp( img + i, b->site[0].before, b->site[0].len )) continue;
+            for (k = 1; k < b->site_count; k++)
+            {
+                unsigned int at = i + (b->site[k].rva - b->site[0].rva);
+                if (memcmp( img + at, b->site[k].before, b->site[k].len )) break;
+            }
+            if (k < b->site_count) continue;
+            if (!matches++) first_hit = i;
+        }
+    }
+    if (matches == 1)
+    {
+        delta = (long long)first_hit - (long long)b->site[0].rva;
+        for (k = 0; k < b->site_count; k++)
+        {
+            out[k] = b->site[k];
+            out[k].rva = (unsigned int)((long long)b->site[k].rva + delta);
+        }
+        *delta_out = delta;
+        return 1;
+    }
+
+    dprintf( 2, "[binned3-512] relocation: the %u-site pattern (span 0x%x) occurs %u times in this build; "
+                "nothing is patched. Candidates (mov r32,0x7fffffff then bsr/lzcnt of it within 256 bytes) "
+                "for a new table:\n", b->site_count, span, matches );
+    for (s = 0; s < nt->FileHeader.NumberOfSections && logged < 96; s++)
+    {
+        unsigned int lo = sec[s].VirtualAddress, i;
+        unsigned int n = sec[s].Misc.VirtualSize < sec[s].SizeOfRawData ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
+
+        if (!(sec[s].Characteristics & IMAGE_SCN_MEM_EXECUTE) || !n || lo >= total_size) continue;
+        if (n > total_size - lo) n = total_size - lo;
+        for (i = lo; i + 6 + 256 <= lo + n && logged < 96; i++)
+        {
+            unsigned int len, j, o = 0;
+            int reg = ios_b3_mov_reg( img + i, &len ), d;
+            char ctx[3 * 48 + 1];
+
+            if (reg < 0) continue;
+            if (len == 5 && i > lo && img[i - 1] == 0x41) continue;   /* the 6-byte form, seen at i-1 */
+            if ((d = ios_b3_bsr_after( img + i + len, 256, reg )) < 0) continue;
+            for (j = 0; j < 48 && i + j < lo + n; j++) o += snprintf( ctx + o, sizeof(ctx) - o, "%02x", img[i + j] );
+            dprintf( 2, "[binned3-512]   cand rva=0x%x len=%u reg=%d bsr+%d bytes: %s\n", i, len, reg, d, ctx );
+            logged++;
+        }
+    }
+    return 0;
+}
+
 static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec,
                                    SIZE_T total_size, const UNICODE_STRING *nt_name )
 {
@@ -26399,10 +26515,34 @@ static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     }
     if (!b)
     {
-        dprintf( 2, "[binned3-512] %s (TimeDateStamp 0x%08x, SizeOfImage 0x%x): not patched, %s (rva 0x%x)\n",
+        static struct ios_b3_site moved[64];
+        static struct ios_b3_build moved_build;
+        static char moved_title[128];
+        const struct ios_b3_build *listed = NULL;
+        long long delta = 0;
+
+        dprintf( 2, "[binned3-512] %s (TimeDateStamp 0x%08x, SizeOfImage 0x%x): not patched as listed, %s (rva 0x%x)\n",
                  debugstr_us(nt_name), (unsigned int)nt->FileHeader.TimeDateStamp,
                  (unsigned int)nt->OptionalHeader.SizeOfImage, why, at );
-        return;
+        for (k = 0; k < ARRAY_SIZE(ios_b3_builds) && !listed; k++)
+            if (ios_b3_builds[k].file && ios_image_file_is( nt_name, ios_b3_builds[k].file )) listed = &ios_b3_builds[k];
+        /* Only a game update (another TimeDateStamp or SizeOfImage) is searched for moved
+         * sites; the listed build with different bytes is left alone. */
+        if (!listed || (nt->FileHeader.TimeDateStamp == listed->stamp &&
+                        nt->OptionalHeader.SizeOfImage == listed->size_of_image) ||
+            !madeira_cfg_bool( "ue-binned3-512-relocate", 1 ) ||   /* [binned3-512]: 0 = patch only the verified build, never a moved copy of its sites */
+            nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || listed->site_count > ARRAY_SIZE(moved) ||
+            !ios_b3_relocate( base, total_size, nt, sec, listed, moved, &delta ))
+            return;
+        moved_build = *listed;
+        moved_build.site = moved;
+        snprintf( moved_title, sizeof(moved_title), "%s, relocated", listed->title );
+        moved_build.title = moved_title;
+        b = &moved_build;
+        dprintf( 2, "[binned3-512] relocation: the %u-site pattern occurs exactly once, %+lld bytes from the "
+                    "verified build (first site 0x%x -> 0x%x); patching the moved sites "
+                    "(ue-binned3-512-relocate = 0 turns this off)\n",
+                 listed->site_count, delta, listed->site[0].rva, moved[0].rva );
     }
     if (ios_b3_pool_copy_exists( base ))
     {
@@ -26602,7 +26742,11 @@ static void ios_image_peek( const char *base, SIZE_T total_size, const IMAGE_NT_
         {
             const IMAGE_TLS_DIRECTORY64 *tls = (const IMAGE_TLS_DIRECTORY64 *)(base + d->VirtualAddress);
             ULONGLONG cbva = tls->AddressOfCallBacks;
+            /* Not relocated yet when the image is mapped: a VA may still be at the
+             * preferred ImageBase rather than at `base`. Each VA is tried both ways. */
+            ULONGLONG pref = nt64->OptionalHeader.ImageBase;
             ULONGLONG cbrva = cbva - (ULONGLONG)(ULONG_PTR)base;
+            if (cbrva >= total_size && cbva - pref < total_size) cbrva = cbva - pref;
 
             dprintf( 2, "[image-peek]   tls dir rva=%#x callbacks va=%#llx (rva %#llx)\n",
                      (unsigned int)d->VirtualAddress, (unsigned long long)cbva, (unsigned long long)cbrva );
@@ -26613,6 +26757,8 @@ static void ios_image_peek( const char *base, SIZE_T total_size, const IMAGE_NT_
                     ULONGLONG cb = ((const ULONGLONG *)(base + cbrva))[k];
                     ULONGLONG rva = cb - (ULONGLONG)(ULONG_PTR)base;
                     char what[16];
+
+                    if (rva >= total_size && cb - pref < total_size) rva = cb - pref;
 
                     if (!cb) break;
                     snprintf( what, sizeof(what), "tls-cb%u", k );

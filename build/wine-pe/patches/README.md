@@ -38,3 +38,19 @@ call failed.
   buffer instead of failing it, uses `arc4random_buf` on Apple (it cannot fail;
   `/dev/urandom` failures were silent), and prints one `[steam-rng]` line the
   first time the sizes disagree.
+
+## 0002-exc-trace-veh-and-exe-tls.patch (ntdll)
+
+Forza Horizon 5 dies at `ForzaHorizon5.exe+0x57331d8` with `c000001d`: the function there starts with
+`3f`, an invalid x64 opcode, in the file on disk, and is called directly during CRT static
+initialisation. Either a vectored handler is meant to catch it, or a TLS callback is meant to rewrite
+it before the entry point.
+
+- `MADEIRA_EXC_TRACE=1`: `[exc-trace]` lines for vectored-handler registration (handler, first,
+  caller), and for every exception other than an access violation: the dispatch (and whether any
+  vectored handler is registered), each vectored handler called and what it returned. 64 of each.
+  Off: one environment read.
+- Always: `[tls-exe]` lines for the main executable's process-attach TLS callbacks (the existing
+  `[tls-life]` lines stop after 24 modules, before the game's own executable), and an `ERR` when a TLS
+  callback raises, which Wine otherwise swallows silently while skipping the module's remaining
+  callbacks.

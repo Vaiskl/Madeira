@@ -267,3 +267,22 @@ macOS, Xcode or Swift. The new test passes.
 - a Steam update changes `TimeDateStamp`, and the patch then turns itself off and logs why
   (`another build`); the sites must then be read again from the new executable;
 - shipping builds may ignore `-binnedmalloc2`; it is worth one cheap try, but do not rely on it.
+
+## Game updates: relocation (`ue-binned3-512-relocate`, default 1)
+
+Build #12 on device: Subliminal had been updated (TimeDateStamp `0xf73b4415`, SizeOfImage `0xbf77000`),
+so the verified entry correctly refused and the 48 GB reserve failed again (`c0000017`).
+
+With `ue-binned3-512 = 1` and an executable of the listed name whose TimeDateStamp or SizeOfImage
+differs, the 11 sites are searched for in the new build's executable sections as one rigid pattern:
+every site's exact original instruction bytes at its original distance from the first site
+(span `0x564d` bytes). The moved sites are patched only when that pattern occurs **exactly once**.
+None, two or more matches patch nothing and log up to 96 candidates
+(`mov r32,0x7fffffff` followed within 256 bytes by `bsr`/`lzcnt` of that register) with 48 bytes of
+context each, from which the new build's own verified entry can be written. The listed build with
+changed bytes (same TimeDateStamp and SizeOfImage) is never searched. The pool-copy guard and the
+all-pages-writable-first write are the same as for the verified build.
+
+Tested in `tests/host/check-binned3-512.py` (reloc harness): a moved pattern found once gets exactly
+its 5 sites; switch off, one site changed, two copies of the pattern, or an existing pool copy each
+leave the image untouched.
