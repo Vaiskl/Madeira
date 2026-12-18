@@ -430,7 +430,7 @@ int main(void)
     reset(); run();
     for (i = 0; i < 0x6000; i++) diff += img[i] != ORIG[i];
     expect("reloc: the moved pattern (found once) gets exactly its 5 sites, at the moved RVAs",
-           !memcmp(img, WANT, sizeof WANT) && diff == 5 && strstr(logbuf, "occurs exactly once, +560 bytes") &&
+           !memcmp(img, WANT, sizeof WANT) && diff == 5 && strstr(logbuf, "found exactly once, +560 bytes") &&
            strstr(logbuf, "5 sites written in memory") && strstr(logbuf, "relocated"));
 
     reset(); reloc_value = 0; run(); reloc_value = 1;
@@ -459,10 +459,77 @@ int main(void)
 """
 RELOC = RELOC.replace("ORIG_BYTES", carr(r_image)).replace("WANT_BYTES", carr(r_want))
 
+# ---- relocation tier 2: the distances inside the allocator changed --------------
+BSR = {"41bc": "450fbde4", "b8": "0fbdc0", "ba": "0fbdd2", "41bb": "450fbddb", "b9": "0fbdc9"}
+def tier2_image(change_reg=False):
+    img = bytearray(random.Random(77).randrange(256) for _ in range(R_SIZE))
+    want = None
+    placed = []
+    for k, (rva, before, after, _) in enumerate(R_SITES):
+        at = rva + 0x300 + k * 0x24          # every distance grows
+        b = before
+        if change_reg and k == 2:
+            b = bytes.fromhex("b9ffffff7f")  # another register: the forms no longer match
+        img[at:at + len(b)] = b
+        form = b[:len(b) - 4].hex()
+        img[at + len(b) + 3:at + len(b) + 3 + len(BSR[form]) // 2] = bytes.fromhex(BSR[form])
+        placed.append((at, b, after))
+    # a far-away int32 clamp that also feeds a bsr: outside 1.5x the span
+    img[0x5000:0x5005] = bytes.fromhex("b8ffffff7f"); img[0x5008:0x500b] = bytes.fromhex("0fbdc0")
+    want = bytearray(img)
+    for at, b, after in placed:
+        want[at:at + len(after)] = after
+    return img, want, placed
+
+t2_img, t2_want, t2_placed = tier2_image()
+t3_img, _, _ = tier2_image(change_reg=True)
+RELOC2 = RELOC.split("static const unsigned char ORIG[0x6000]")[0] + r"""
+static const unsigned char ORIG[0x6000] = ORIG_BYTES;
+static const unsigned char WANT[0x6000] = WANT_BYTES;
+static const unsigned char ORIG3[0x6000] = ORIG3_BYTES;
+static unsigned char *img;
+static IMAGE_NT_HEADERS nt;
+static IMAGE_SECTION_HEADER sec[1];
+static UNICODE_STRING name;
+static WCHAR wbuf[128];
+static void reset(const unsigned char *src)
+{
+    const char *s = "\\\\??\\\\C:\\\\G\\\\Subliminal-Win64-Shipping.exe";
+    size_t i, n = strlen(s);
+    for (i = 0; i < n; i++) wbuf[i] = (unsigned char)s[i];
+    name.Buffer = wbuf; name.Length = name.MaximumLength = (unsigned short)(n * 2);
+    memcpy(img, src, 0x6000);
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64; nt.FileHeader.NumberOfSections = 1;
+    nt.FileHeader.TimeDateStamp = 0x33333333; nt.FileHeader.Characteristics = 0x22;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC; nt.OptionalHeader.SizeOfImage = 0x6000;
+    sec[0].VirtualAddress = 0x1000; sec[0].Misc.VirtualSize = 0x5000; sec[0].SizeOfRawData = 0x5000;
+    sec[0].Characteristics = 0x60000020;
+    logbuf[0] = 0; ios_jit_mapping_count = 0;
+}
+int main(void)
+{
+    int fails = 0, good;
+    unsigned i, d = 0;
+    if (posix_memalign((void **)&img, 0x1000, 0x6000)) return 2;
+    reset(ORIG); ios_binned3_512_patch((char *)img, &nt, sec, 0x6000, &name);
+    for (i = 0; i < 0x6000; i++) d += img[i] != ORIG[i];
+    good = !memcmp(img, WANT, sizeof WANT) && d == 5 && strstr(logbuf, "tier 2") && strstr(logbuf, "5 sites written");
+    printf("%s reloc2: distances changed -> tier 2 finds the one run and patches exactly its 5 sites\n", good ? "ok  " : "FAIL");
+    if (!good) { printf("      log: %s", logbuf); fails++; }
+    reset(ORIG3); ios_binned3_512_patch((char *)img, &nt, sec, 0x6000, &name);
+    good = !memcmp(img, ORIG3, sizeof ORIG3) && strstr(logbuf, "0 runs with the listed forms") && !strstr(logbuf, "written");
+    printf("%s reloc2: one site uses another register -> nothing patched\n", good ? "ok  " : "FAIL");
+    if (!good) { printf("      log: %s", logbuf); fails++; }
+    return fails != 0;
+}
+"""
+RELOC2 = (RELOC2.replace("ORIG3_BYTES", carr(t3_img)).replace("ORIG_BYTES", carr(t2_img))
+          .replace("WANT_BYTES", carr(t2_want)))
+
 flags = ["-std=gnu11", "-Wall", "-Wno-unused-function", "-Werror=implicit-function-declaration",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 with tempfile.TemporaryDirectory() as tmp:
-    for name, code, runs in (("lint", LINT, [[]]), ("harness", HARNESS, [["off"], ["on"]]), ("reloc", RELOC, [[]])):
+    for name, code, runs in (("lint", LINT, [[]]), ("harness", HARNESS, [["off"], ["on"]]), ("reloc", RELOC, [[]]), ("reloc2", RELOC2, [[]])):
         c, exe = os.path.join(tmp, name + ".c"), os.path.join(tmp, name)
         Path(c).write_text(code)
         built = subprocess.run([cc, *flags, c, "-o", exe], capture_output=True, text=True)

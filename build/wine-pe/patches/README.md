@@ -54,3 +54,11 @@ it before the entry point.
   `[tls-life]` lines stop after 24 modules, before the game's own executable), and an `ERR` when a TLS
   callback raises, which Wine otherwise swallows silently while skipping the module's remaining
   callbacks.
+
+The unix half of the same switch is in `build/ntdll-unix` (`[at-trace]` in `process_ios.c`,
+`thread_ios.c`, `virtual_ios.c`). Evidence so far (build #12 log, 17:59): the exe's two TLS
+callbacks run with no exception; just before the crash it reserves 16 MB of RWX memory right after
+its own image (`req_addr=0x13e30c000`), FEX marks it as self-modifying code, and the next thing that
+runs is the 5 invalid bytes at `0x57331d8`, which are followed by an ordinary prologue: a 5-byte
+slot where a `jmp rel32` into that region is evidently meant to be written. No protection change on
+`.text` was requested after the loader's own, so whatever should write that jump never tried.

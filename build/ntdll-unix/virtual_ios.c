@@ -26461,6 +26461,64 @@ static int ios_b3_relocate( const char *base, SIZE_T total_size, const IMAGE_NT_
         return 1;
     }
 
+    if (!matches)
+    {
+        /* Tier 2: the compiler moved code inside the allocator, so the distances
+         * changed. Collect every `mov r32,0x7fffffff` followed within 1 KB by
+         * a bsr/lzcnt of that register (the stride idiom, `1 << bsr(0x7fffffff)`),
+         * in address order, and look for runs of exactly site_count of them whose
+         * instruction forms (opcode and register, the bytes before the immediate)
+         * equal the listed sites' forms in the same order, spanning at most 1.5x
+         * the listed span. Patched only when exactly one such run exists. */
+        static unsigned int cand[4096];
+        unsigned int nc = 0, c, hits = 0, hit_at = 0;
+
+        for (s = 0; s < nt->FileHeader.NumberOfSections && nc < ARRAY_SIZE(cand); s++)
+        {
+            unsigned int lo = sec[s].VirtualAddress, i;
+            unsigned int n = sec[s].Misc.VirtualSize < sec[s].SizeOfRawData ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
+
+            if (!(sec[s].Characteristics & IMAGE_SCN_MEM_EXECUTE) || !n || lo >= total_size) continue;
+            if (n > total_size - lo) n = total_size - lo;
+            for (i = lo + 1; i + 6 + 1024 <= lo + n && nc < ARRAY_SIZE(cand); i++)
+            {
+                unsigned int len;
+                int reg = ios_b3_mov_reg( img + i, &len );
+                if (reg < 0 || (len == 5 && img[i - 1] == 0x41)) continue;
+                if (ios_b3_bsr_after( img + i + len, 1024, reg ) < 0) continue;   /* a loop may keep the constant a while */
+                cand[nc++] = i;
+            }
+        }
+        for (c = 0; c + b->site_count <= nc; c++)
+        {
+            unsigned int lim = span + span / 2;
+            if (cand[c + b->site_count - 1] - cand[c] > lim) continue;
+            for (k = 0; k < b->site_count; k++)
+            {
+                const struct ios_b3_site *st = &b->site[k];
+                unsigned int len;
+                if (ios_b3_mov_reg( img + cand[c + k], &len ) < 0 || len != st->len ||
+                    memcmp( img + cand[c + k], st->before, st->len )) break;
+            }
+            if (k < b->site_count) continue;
+            if (!hits++) hit_at = c;
+        }
+        if (hits == 1)
+        {
+            for (k = 0; k < b->site_count; k++)
+            {
+                out[k] = b->site[k];
+                out[k].rva = cand[hit_at + k];
+            }
+            *delta_out = (long long)cand[hit_at] - (long long)b->site[0].rva;
+            dprintf( 2, "[binned3-512] relocation (tier 2): the distances changed, but exactly one run of %u "
+                        "stride sites with the listed forms was found (0x%x..0x%x, %u candidates in all)\n",
+                     b->site_count, cand[hit_at], cand[hit_at + b->site_count - 1], nc );
+            return 1;
+        }
+        dprintf( 2, "[binned3-512] relocation (tier 2): %u runs with the listed forms among %u candidates\n", hits, nc );
+    }
+
     dprintf( 2, "[binned3-512] relocation: the %u-site pattern (span 0x%x) occurs %u times in this build; "
                 "nothing is patched. Candidates (mov r32,0x7fffffff then bsr/lzcnt of it within 256 bytes) "
                 "for a new table:\n", b->site_count, span, matches );
@@ -26539,7 +26597,7 @@ static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const
         snprintf( moved_title, sizeof(moved_title), "%s, relocated", listed->title );
         moved_build.title = moved_title;
         b = &moved_build;
-        dprintf( 2, "[binned3-512] relocation: the %u-site pattern occurs exactly once, %+lld bytes from the "
+        dprintf( 2, "[binned3-512] relocation: the %u sites were found exactly once, %+lld bytes from the "
                     "verified build (first site 0x%x -> 0x%x); patching the moved sites "
                     "(ue-binned3-512-relocate = 0 turns this off)\n",
                  listed->site_count, delta, listed->site[0].rva, moved[0].rva );
@@ -39127,8 +39185,25 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
  *             NtWriteVirtualMemory   (NTDLL.@)
  *             ZwWriteVirtualMemory   (NTDLL.@)
  */
+static NTSTATUS ios_nt_write_virtual_memory( HANDLE process, void *addr, const void *buffer,
+                                             SIZE_T size, SIZE_T *bytes_written );
+
+/* [at-trace]: see process_ios.c; MADEIRA_EXC_TRACE=1 logs writes into a process. */
 NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer,
                                       SIZE_T size, SIZE_T *bytes_written )
+{
+    static int on = -1, n;
+    NTSTATUS st = ios_nt_write_virtual_memory( process, addr, buffer, size, bytes_written );
+
+    if (on < 0) { const char *e = getenv( "MADEIRA_EXC_TRACE" ); on = e && e[0] == '1'; }
+    if (on && n++ < 48)
+        dprintf( 2, "[at-trace] NtWriteVirtualMemory process=%p addr=%p size=0x%lx -> 0x%x\n",
+                 process, addr, (unsigned long)size, (unsigned)st );
+    return st;
+}
+
+static NTSTATUS ios_nt_write_virtual_memory( HANDLE process, void *addr, const void *buffer,
+                                             SIZE_T size, SIZE_T *bytes_written )
 {
     unsigned int status;
 

@@ -4201,8 +4201,43 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
 /**********************************************************************
  *           NtQueryInformationProcess  (NTDLL.@)
  */
+
+/* iOS-Madeira [at-trace]: with MADEIRA_EXC_TRACE=1, the queries an anti-tamper
+ * layer makes before it unpacks or patches code (debugger port/flags/object,
+ * hiding a thread from the debugger, writes into its own process) are logged
+ * with their answers, 48 of each kind. Off: one getenv. */
+static int ios_at_trace(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_EXC_TRACE" ); on = e && e[0] == '1'; }
+    return on;
+}
+
+static NTSTATUS ios_nt_query_information_process( HANDLE handle, PROCESSINFOCLASS class, void *info,
+                                                  ULONG size, ULONG *ret_len );
+
 NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info,
                                            ULONG size, ULONG *ret_len )
+{
+    NTSTATUS st = ios_nt_query_information_process( handle, class, info, size, ret_len );
+
+    if ((class == ProcessDebugPort || class == ProcessDebugObjectHandle || class == ProcessDebugFlags ||
+         class == ProcessImageFileName || class == ProcessImageFileNameWin32) && ios_at_trace())
+    {
+        static int n;
+        if (n++ < 48)
+        {
+            unsigned long long v = 0;
+            if (!st && info && size >= sizeof(ULONG)) v = size >= 8 ? *(ULONGLONG *)info : *(ULONG *)info;
+            dprintf( 2, "[at-trace] NtQueryInformationProcess class=%u handle=%p -> 0x%x value=0x%llx\n",
+                     (unsigned)class, handle, (unsigned)st, v );
+        }
+    }
+    return st;
+}
+
+static NTSTATUS ios_nt_query_information_process( HANDLE handle, PROCESSINFOCLASS class, void *info,
+                                                  ULONG size, ULONG *ret_len )
 {
     unsigned int ret = STATUS_SUCCESS;
     ULONG len = 0;

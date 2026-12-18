@@ -3806,6 +3806,14 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
     }
 
     case ThreadHideFromDebugger:
+        {   /* iOS-Madeira [at-trace]: MADEIRA_EXC_TRACE=1 (see process_ios.c) */
+            static int on = -1, n;
+            const char *e;
+            if (on < 0) { e = getenv( "MADEIRA_EXC_TRACE" ); on = e && e[0] == '1'; }
+            if (on && n++ < 48)
+                dprintf( 2, "[at-trace] NtSetInformationThread(ThreadHideFromDebugger) handle=%p length=%u\n",
+                         handle, (unsigned)length );
+        }
         if (length) return STATUS_INFO_LENGTH_MISMATCH;
         SERVER_START_REQ( set_thread_info )
         {
