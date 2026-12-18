@@ -75,7 +75,8 @@
       "compat/love/lua51.dll",
       "licenses/LuaJIT-MIT.txt",
       "arm64ec-windows/wineios.drv",
-      "arm64ec-windows/tftrace-x64.dll"
+      "arm64ec-windows/tftrace-x64.dll",
+      "arm64ec-windows/gamingtcui.dll"
     ],
     "prebuilt": [
       "aarch64-windows/child-test.exe",
