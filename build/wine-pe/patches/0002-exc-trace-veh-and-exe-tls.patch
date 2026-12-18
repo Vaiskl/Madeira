@@ -1,5 +1,5 @@
 diff --git a/dlls/ntdll/exception.c b/dlls/ntdll/exception.c
-index e90eb01..6f642bb 100644
+index e90eb01..4e901b6 100644
 --- a/dlls/ntdll/exception.c
 +++ b/dlls/ntdll/exception.c
 @@ -99,6 +99,27 @@ static const char *debugstr_exception_code( DWORD code )
@@ -45,8 +45,8 @@ index e90eb01..6f642bb 100644
 +        {
 +            static LONG xt_ret;
 +            if (InterlockedIncrement( &xt_ret ) <= 64)
-+                ERR( "[exc-trace] veh %p returned %ld (-1 = continue execution) code=%08lx Rip now %p\n",
-+                     func, ret, rec->ExceptionCode, (void *)(ULONG_PTR)context->Rip );
++                ERR( "[exc-trace] veh %p returned %ld (-1 = continue execution) code=%08lx\n",
++                     func, ret, rec->ExceptionCode );
 +        }
  #ifdef __arm64ec__
          if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
