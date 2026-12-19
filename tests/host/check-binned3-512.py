@@ -70,6 +70,7 @@ funcs = [function(sig) for sig in ("static int ios_image_file_is(",
                                    "static int ios_b3_mov_reg(",
                                    "static int ios_b3_bsr_after(",
                                    "static int ios_b3_relocate(",
+                                   "static void ios_b3_masks(",
                                    "static void ios_binned3_512_patch(")]
 body = "".join(funcs[1:])
 for bad in ("NtAllocateVirtualMemory", "allocate_virtual_memory", "mmap(", "open(", "fopen", "write(", "unlink"):
@@ -366,9 +367,11 @@ SHIFT = 0x230
 for rva, before, _, _ in R_SITES:
     r_image[rva + SHIFT:rva + SHIFT + len(before)] = before
 r_image[0x1185 + SHIFT:0x1188 + SHIFT] = bytes.fromhex("0fbdc0")   # bsr eax,eax after the 2nd site
+r_image[0x1500:0x1507] = bytes.fromhex("4881e1000000c0")   # and rcx,0xffffffffc0000000 inside the allocator ranges
 r_want = bytearray(r_image)
 for rva, _, after, _ in R_SITES:
     r_want[rva + SHIFT:rva + SHIFT + len(after)] = after
+r_want[0x1506] = 0xe0                                       # -> and rcx,0xffffffffe0000000
 r_table = "static const struct ios_b3_site t_sites[] = {\n" + "".join(
     f'  {{ 0x{r:x}, {len(b)}, {carr(b)}, {carr(a)}, "{w}" }},\n' for r, b, a, w in R_SITES) + "};\n"
 r_table += "static const struct ios_b3_range t_ranges[] = { { 0x1000, 0x1100, {0} } };\n"
@@ -429,8 +432,9 @@ int main(void)
 
     reset(); run();
     for (i = 0; i < 0x6000; i++) diff += img[i] != ORIG[i];
-    expect("reloc: the moved pattern (found once) gets exactly its 5 sites, at the moved RVAs",
-           !memcmp(img, WANT, sizeof WANT) && diff == 5 && strstr(logbuf, "found exactly once, +560 bytes") &&
+    expect("reloc: the moved pattern (found once) gets exactly its 5 sites, at the moved RVAs, and the 1 GB mask in its range",
+           !memcmp(img, WANT, sizeof WANT) && diff == 6 && strstr(logbuf, "mask rva=0x1500 and r64,0xffffffffc0000000") &&
+           strstr(logbuf, "masks: 1 1 GB masks/shifts") && strstr(logbuf, "[b3-dump] ") && strstr(logbuf, "found exactly once, +560 bytes") &&
            strstr(logbuf, "5 sites written in memory") && strstr(logbuf, "relocated"));
 
     reset(); reloc_value = 0; run(); reloc_value = 1;

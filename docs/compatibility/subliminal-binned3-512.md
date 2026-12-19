@@ -286,3 +286,19 @@ all-pages-writable-first write are the same as for the verified build.
 Tested in `tests/host/check-binned3-512.py` (reloc harness): a moved pattern found once gets exactly
 its 5 sites; switch off, one site changed, two copies of the pattern, or an existing pool copy each
 leave the image untouched.
+
+## Build #15 on device: patched, then "unrecognized small block"
+
+The relocation found the 11 sites at +2144 bytes (rigid pattern, once) and wrote them. The arena
+reserve became `0x600000000` (24 GB) and was granted at `0x7600000000`. The game then stopped:
+`FMallocBinned3 Attempt to free an unrecognized small block 0000007660031BA0` (MallocBinned3.cpp:337).
+At 512 MB pools that pointer is pool 3 + `0x31BA0`; at 1 GB pools it would be pool 1 + `0x20031BA0`.
+Allocation used the new stride; one step of the free path did not. The free leaf passes the pool
+index to `0x131e970`, which neither reads the arena base nor contains the stride idiom: the shape of
+an inlined `ptr & ~(1 GB - 1)`, i.e. `and r64, 0xffffffffc0000000`, which no probe searched for.
+
+`ue-binned3-512-masks` (default 1): inside the listed ranges (moved with the sites, ±0x400) every
+1 GB mask (`and r64, imm32 0xc0000000`, `and rax`, movabs `0xffffffffc0000000`), `and r, 0x3fffffff`,
+and `shl`/`shr r64, 30` is logged and rewritten to its 512 MB form. `ue-binned3-512-dump` (default 1)
+writes the same window to the log as hex (`[b3-dump]`), so the functions can be disassembled off the
+device if something else remains.

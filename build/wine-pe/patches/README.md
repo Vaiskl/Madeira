@@ -62,3 +62,13 @@ its own image (`req_addr=0x13e30c000`), FEX marks it as self-modifying code, and
 runs is the 5 invalid bytes at `0x57331d8`, which are followed by an ordinary prologue: a 5-byte
 slot where a `jmp rel32` into that region is evidently meant to be written. No protection change on
 `.text` was requested after the loader's own, so whatever should write that jump never tried.
+
+### Build #15 result: the write that fails
+
+With `MADEIRA_EXC_TRACE=1`: no vectored handler is ever registered; the exe's two TLS callbacks run
+and return. Then, on the game's main thread, a fresh RW page is allocated (`0x7045f10000`) and
+`NtWriteVirtualMemory(process=0x3d0, that page, 0x5c bytes)` returns **c0000022** — a real handle to
+the game's own process, sent to the server, which cannot reach into an iOS process. The 16 MB RWX
+region is reserved next, and the game runs into the 5 placeholder bytes. Fix:
+`build/ntdll-unix/virtual_ios.c` `[self-vm]` (madeira.cfg `self-vm-write`, default 1) serves reads
+and writes through a real handle to the calling process in-process, as Windows and Wine on Linux do.

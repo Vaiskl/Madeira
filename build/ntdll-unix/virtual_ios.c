@@ -26546,6 +26546,96 @@ static int ios_b3_relocate( const char *base, SIZE_T total_size, const IMAGE_NT_
     return 0;
 }
 
+/* [binned3-512] stride-derived masks (madeira.cfg ue-binned3-512-masks, default 1;
+ * only after the 11 sites were written).
+ *
+ * Build #15 on device: with the 11 sites written, Subliminal's arena reserve
+ * became 24 GB and was granted, then the game stopped with "FMallocBinned3
+ * Attempt to free an unrecognized small block 0x7660031BA0" (arena base
+ * 0x7600000000). At 512 MB pools that pointer is pool 3 + 0x31BA0; at 1 GB pools
+ * it would be pool 1 + 0x20031BA0. So allocation used the new stride and one
+ * step of the free path still uses 1 GB. The free leaf hands the pool index to a
+ * callee that, per the probe, neither reads the arena base nor contains the
+ * stride idiom, which is what an inlined `ptr & ~(1 GB - 1)` looks like: an
+ * `and r64, imm32 0xc0000000` (sign-extended to 0xffffffffc0000000) or a movabs of
+ * that mask. The probe looked for 0x40000000, 0x3fffffff and shifts by 30, never
+ * for this mask.
+ *
+ * Inside the allocator's own functions (the listed ranges, moved with the
+ * sites) this finds and logs every 1 GB mask, `and r, 0x3fffffff`, and
+ * shl/shr r64 by 30, and rewrites each to its 512 MB form. It also writes the
+ * whole range as hex to the log (ue-binned3-512-dump, default 1) so the
+ * functions can be disassembled off the device if this is not the last step. */
+static void ios_b3_masks( char *base, SIZE_T total_size, const struct ios_b3_build *b, long long delta )
+{
+    unsigned char *img = (unsigned char *)base;
+    unsigned int k, lo = ~0u, hi = 0, i, found = 0, written = 0;
+    int patch = madeira_cfg_bool( "ue-binned3-512-masks", 1 );   /* [binned3-512]: 0 = log the 1 GB masks/shifts in FMallocBinned3 but do not rewrite them */
+
+    for (k = 0; k < b->range_count; k++)
+    {
+        long long r0 = (long long)b->range[k].rva + delta, r1 = r0 + b->range[k].len;
+        if (r0 < 0 || r1 > (long long)total_size) return;
+        if ((unsigned int)r0 < lo) lo = (unsigned int)r0;
+        if ((unsigned int)r1 > hi) hi = (unsigned int)r1;
+    }
+    if (lo >= hi) return;
+    lo = lo > 0x400 ? lo - 0x400 : 0;
+    hi = hi + 0x400 < total_size ? hi + 0x400 : (unsigned int)total_size;
+
+    for (i = lo; i + 10 <= hi; i++)
+    {
+        const unsigned char *q = img + i;
+        unsigned int at = 0, len = 0, rex = q[0];
+        unsigned char nb = 0;
+        const char *what = NULL;
+
+        if ((rex & 0xf8) == 0x48 && q[1] == 0x81 && (q[2] & 0xf8) == 0xe0 &&            /* and r64, imm32 */
+            q[3] == 0 && q[4] == 0 && q[5] == 0 && q[6] == 0xc0)
+            { what = "and r64,0xffffffffc0000000"; at = 6; nb = 0xe0; len = 7; }
+        else if (rex == 0x48 && q[1] == 0x25 && q[2] == 0 && q[3] == 0 && q[4] == 0 && q[5] == 0xc0)
+            { what = "and rax,0xffffffffc0000000"; at = 5; nb = 0xe0; len = 6; }
+        else if ((rex & 0xfa) == 0x48 && q[1] >= 0xb8 && q[1] <= 0xbf && q[2] == 0 && q[3] == 0 && q[4] == 0 &&
+                 q[5] == 0xc0 && q[6] == 0xff && q[7] == 0xff && q[8] == 0xff && q[9] == 0xff)
+            { what = "movabs r64,0xffffffffc0000000"; at = 5; nb = 0xe0; len = 10; }
+        else if ((rex & 0xf0) == 0x40 && q[1] == 0x81 && (q[2] & 0xf8) == 0xe0 &&
+                 q[3] == 0xff && q[4] == 0xff && q[5] == 0xff && q[6] == 0x3f)
+            { what = "and r,0x3fffffff"; at = 6; nb = 0x1f; len = 7; }
+        else if (q[0] == 0x25 && q[1] == 0xff && q[2] == 0xff && q[3] == 0xff && q[4] == 0x3f && i > lo && (q[-1] & 0xf0) != 0x40)
+            { what = "and eax,0x3fffffff"; at = 4; nb = 0x1f; len = 5; }
+        else if ((rex & 0xfa) == 0x48 && q[1] == 0xc1 && ((q[2] & 0xf8) == 0xe8 || (q[2] & 0xf8) == 0xe0) && q[3] == 0x1e)
+            { what = (q[2] & 0xf8) == 0xe8 ? "shr r64,30" : "shl r64,30"; at = 3; nb = 0x1d; len = 4; }
+        if (!what) continue;
+        found++;
+        if (patch)
+        {
+            uintptr_t a = (uintptr_t)base + i + at;
+            uintptr_t pg = a & ~(uintptr_t)host_page_mask;
+            if (!mprotect( (void *)pg, host_page_mask + 1, PROT_READ | PROT_WRITE )) { img[i + at] = nb; written++; }
+        }
+        {
+            char hx[3 * 16 + 1];
+            unsigned int j, o = 0;
+            for (j = 0; j < len; j++) o += snprintf( hx + o, sizeof(hx) - o, "%02x", q[j] );
+            dprintf( 2, "[binned3-512] mask rva=0x%x %s -> %s (%s)\n", i, what, hx,
+                     patch ? "rewritten for 512 MB" : "logged only, ue-binned3-512-masks = 0" );
+        }
+        i += len - 1;
+    }
+    dprintf( 2, "[binned3-512] masks: %u 1 GB masks/shifts in 0x%x..0x%x, %u rewritten\n", found, lo, hi, written );
+
+    if (madeira_cfg_bool( "ue-binned3-512-dump", 1 ))   /* [binned3-512]: 1 = write the FMallocBinned3 functions of a relocated build to the log as hex */
+    {
+        for (i = lo; i < hi; i += 64)
+        {
+            char hx[2 * 64 + 1];
+            unsigned int j, o = 0;
+            for (j = 0; j < 64 && i + j < hi; j++) o += snprintf( hx + o, sizeof(hx) - o, "%02x", img[i + j] );
+            dprintf( 2, "[b3-dump] %08x %s\n", i, hx );
+        }
+    }
+}
+
 static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec,
                                    SIZE_T total_size, const UNICODE_STRING *nt_name )
 {
@@ -26553,7 +26643,8 @@ static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     const struct ios_b3_build *b = NULL;
     const char *why = NULL;
     unsigned int k, at = 0;
-    int named = 0;
+    int named = 0, relocated = 0;
+    long long rel_delta = 0;
 
     if (enabled < 0)
         enabled = madeira_cfg_bool( "ue-binned3-512", 0 );   /* [binned3-512]: Unreal Engine 5 FMallocBinned3 pools 1 GB -> 512 MB in memory, only for a verified build listed in virtual_ios.c (Subliminal: its 48 GB arena reserve -> 24 GB); the game files are not changed */
@@ -26597,6 +26688,7 @@ static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const
         snprintf( moved_title, sizeof(moved_title), "%s, relocated", listed->title );
         moved_build.title = moved_title;
         b = &moved_build;
+        relocated = 1; rel_delta = delta;
         dprintf( 2, "[binned3-512] relocation: the %u sites were found exactly once, %+lld bytes from the "
                     "verified build (first site 0x%x -> 0x%x); patching the moved sites "
                     "(ue-binned3-512-relocate = 0 turns this off)\n",
@@ -26615,6 +26707,7 @@ static void ios_binned3_512_patch( char *base, const IMAGE_NT_HEADERS *nt, const
     dprintf( 2, "[binned3-512] %s at %p: %u sites written in memory (FMallocBinned3 stride 1 GB -> 512 MB); "
                 "its arena reserve should now be 0x%llx instead of 0x%llx (madeira.cfg ue-binned3-512 = 0 turns it off)\n",
              b->title, base, b->site_count, b->reserve_after, b->reserve_before );
+    ios_b3_masks( base, total_size, b, relocated ? rel_delta : 0 );
 }
 #endif
 
@@ -39141,6 +39234,33 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
  *             NtReadVirtualMemory   (NTDLL.@)
  *             ZwReadVirtualMemory   (NTDLL.@)
  */
+/* [self-vm] (madeira.cfg self-vm-write, default 1): a real handle to the calling
+ * process itself (OpenProcess(GetCurrentProcessId()), DuplicateHandle of the
+ * pseudo handle) is served in-process for NtReadVirtualMemory and
+ * NtWriteVirtualMemory, as the pseudo handle already was for reads. The server
+ * route has no way into an iOS process and answers c0000022, where Windows and
+ * Wine on Linux (/proc/pid/mem) succeed. Build #15 on device: Forza Horizon 5
+ * allocates a fresh RW page right after its TLS callbacks and writes 0x5c bytes
+ * into it through a real handle to itself; the write failed with c0000022 and the
+ * game then ran into the 5 invalid bytes at exe+0x57331d8 that its start-up was
+ * evidently meant to overwrite (WriteProcessMemory makes code pages writable
+ * itself, through NtProtectVirtualMemory, before it calls NtWriteVirtualMemory).
+ * 0 = every real handle goes to the server, as before. */
+static BOOL ios_vm_handle_is_self( HANDLE process )
+{
+    static int on = -1;
+    PROCESS_BASIC_INFORMATION pbi;
+
+    if (process == GetCurrentProcess()) return TRUE;
+    if (on < 0) on = madeira_cfg_bool( "self-vm-write", 1 );   /* [self-vm]: 1 = a real handle to this process reads and writes its memory in-process */
+    if (!on) return FALSE;
+    /* compare_objects needs no access right on the handle; a handle opened with
+     * PROCESS_VM_WRITE alone cannot be queried for its process id. */
+    if (NtCompareObjects( process, GetCurrentProcess() ) == STATUS_SUCCESS) return TRUE;
+    if (NtQueryInformationProcess( process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL )) return FALSE;
+    return pbi.UniqueProcessId == (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess;
+}
+
 NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buffer,
                                      SIZE_T size, SIZE_T *bytes_read )
 {
@@ -39151,7 +39271,7 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
         status = STATUS_ACCESS_VIOLATION;
         size = 0;
     }
-    else if (process == GetCurrentProcess())
+    else if (ios_vm_handle_is_self( process ))
     {
         __TRY
         {
@@ -39197,8 +39317,9 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
 
     if (on < 0) { const char *e = getenv( "MADEIRA_EXC_TRACE" ); on = e && e[0] == '1'; }
     if (on && n++ < 48)
-        dprintf( 2, "[at-trace] NtWriteVirtualMemory process=%p addr=%p size=0x%lx -> 0x%x\n",
-                 process, addr, (unsigned long)size, (unsigned)st );
+        dprintf( 2, "[at-trace] NtWriteVirtualMemory process=%p addr=%p size=0x%lx -> 0x%x tid=%04x\n",
+                 process, addr, (unsigned long)size, (unsigned)st,
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread );
     return st;
 }
 
@@ -39207,7 +39328,23 @@ static NTSTATUS ios_nt_write_virtual_memory( HANDLE process, void *addr, const v
 {
     unsigned int status;
 
-    if (virtual_check_buffer_for_read( buffer, size ))
+    if (virtual_check_buffer_for_read( buffer, size ) && ios_vm_handle_is_self( process ))
+    {
+        /* [self-vm]: like the read side; a page that is not writable faults into
+         * the handler and gives STATUS_PARTIAL_COPY, as on Windows. */
+        __TRY
+        {
+            memmove( addr, buffer, size );
+            status = STATUS_SUCCESS;
+        }
+        __EXCEPT
+        {
+            status = STATUS_PARTIAL_COPY;
+            size = 0;
+        }
+        __ENDTRY
+    }
+    else if (virtual_check_buffer_for_read( buffer, size ))
     {
         SERVER_START_REQ( write_process_memory )
         {
