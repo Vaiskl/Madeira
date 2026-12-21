@@ -127,6 +127,13 @@ git push build $C:refs/heads/codex/pr-build-steam-rng-fix
   source resolver; `mfmp4srcsnk.dll` is absent so Wine falls back to winegstreamer's
   wg_parser) crashed once at startup (c0000005 in the exe's static init); unconfirmed
   whether the line or a race is the cause.
+- **The Complex, videos (16:54 run, #20):** without NOCOPY (NOCOPY crashes it in its static
+  init) and with `env.MADEIRA_WG_64BIT = 1`, the MF source resolver falls back to winegstreamer
+  and `[wg-parser]` opens the MP4s (H.264 1920x1080 on VideoToolbox, AAC on AudioToolbox). The
+  media session's topology loader then needs `resampledmo.dll` (missing from the farm), and
+  winegstreamer's resampler needs a PCM/float `wg_transform` (the iOS transform only does WMA
+  and H.264), so playback never starts and the UI stays white. **Next:** add resampledmo to the
+  farm + a PCM/float convert/resample path in `winegstreamer_unixlib_ios.c`.
 - **RaceRoom:** chrome_elf.dll's PartitionAlloc asks 32 GB/64 GB; config needs the
   Chromium set (section 5 of the Give-to-Claude guide) plus `env.MADEIRA_SC_PA_EXES = RRRE64.exe` (#21).
 - **Dreamcore:** works on the baseline; keep it working.
