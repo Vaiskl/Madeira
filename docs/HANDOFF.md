@@ -106,6 +106,8 @@ git push build $C:refs/heads/codex/pr-build-steam-rng-fix
 | #19 | `ue-binned3-auto` (default on): finds the Binned3 stride constants in ANY UE5 exe from its free-check string and patches them. On Subliminal's real code it finds exactly the 12 verified sites. Also an H.264 decoder MFT on VideoToolbox (`msmpeg2vdec` now in the farm) for Unreal's ElectraPlayer videos. | `virtual_ios.c`, `build/ntdll-unix/wg_transform_h264_ios.c`, `docs/MEDIA.md`, `tests/host/check-wg-h264.py` |
 | #20 | Auto-fix (madeira.cfg `auto-fix`, default on): after a failed session it adds known settings to the game's config in an `# auto-fix` block. Also a geometry-emulation vertex shader returned only as `<name>.dxil_irconverter_object_shader` is accepted (Subliminal's VoxelizeVS volume-fog pass had all of its ~15,000 draws per session skipped). | `LogStore.swift` (AutoFix), `LogSummary.swift`, `madeira_d3d12.c` |
 
+| #21 | `env.MADEIRA_SC_PA_EXES`: the Social Club PartitionAlloc layout (`SC_PA_POOLS = 2`) for other Chromium-embedding programs (RaceRoom's RRRE64.exe). Crash reporters no longer named as "the game" in summaries. The build number is stamped into the app (`[build] v0.2.0 build #N (sha)`) from the snapshot subject. | `virtual_ios.c`, `LogSummary.swift`, `tools/build/package-ipa.sh` |
+
 ## 6. Game status (21 Dec 2026)
 
 - **Subliminal:** in game, about 30 FPS at 944x656 on the High preset (GPU bound).
@@ -121,6 +123,12 @@ git push build $C:refs/heads/codex/pr-build-steam-rng-fix
   #18, untested). The cfg needs `env.MADEIRA_X64_IMAGE_NOCOPY = 1` with a capital X.
 - **Forza Horizon 5:** signs in to Steam, then dies before a window. Anti-tamper
   placeholder at exe+0x57331d8, a VEH at exe+0x5715a98. Untested since #17.
+- **The Complex:** `env.MADEIRA_WG_64BIT = 1` (needed for its MP4 videos through the MF
+  source resolver; `mfmp4srcsnk.dll` is absent so Wine falls back to winegstreamer's
+  wg_parser) crashed once at startup (c0000005 in the exe's static init); unconfirmed
+  whether the line or a race is the cause.
+- **RaceRoom:** chrome_elf.dll's PartitionAlloc asks 32 GB/64 GB; config needs the
+  Chromium set (section 5 of the Give-to-Claude guide) plus `env.MADEIRA_SC_PA_EXES = RRRE64.exe` (#21).
 - **Dreamcore:** works on the baseline; keep it working.
 - CS2 is out of scope.
 
