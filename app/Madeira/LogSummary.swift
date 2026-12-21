@@ -107,6 +107,8 @@ enum LogSummary {
         var oversizeRefused = false
         /// A program ended on an instruction this CPU lacks (c000001d).
         var illegalInstruction = false
+        /// An illegal-instruction exception was raised (a program may have caught it).
+        var illegalRaised = false
         /// A DLL could not be loaded for lack of memory (c0000017).
         var dllOutOfMemory: Bool { missing.contains { $0.status.lowercased() == "c0000017" } }
 
@@ -234,6 +236,10 @@ enum LogSummary {
             }
             if let r = line.range(of: "[exit-report] status=") { facts.exitReport = String(line[r.upperBound...]) }
             if line.contains("Large memory reservations) would serve it in part") { facts.oversizeRefused = true }
+            // An illegal instruction raised and then a DLL failing its start-up (RaceRoom's
+            // chrome_elf.dll, 2026-12-21: AVX code, then Chromium's CHECK turned it into 80000003).
+            if line.contains("[exc-disp] raise"), line.contains("code=c000001d") { facts.illegalRaised = true }
+            if facts.illegalRaised, line.contains("failed to initialize, aborting") { facts.illegalInstruction = true }
             if line.contains("exit_code=0xc000001d") || line.contains("Unhandled illegal instruction")
                 || line.lowercased().contains("[exit-report] status=0xc000001d") { facts.illegalInstruction = true }
             if line.contains("[frontend] graceful close requested"), facts.quitAsked == nil {
