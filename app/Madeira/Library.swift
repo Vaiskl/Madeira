@@ -7172,7 +7172,7 @@ struct QuickFix: Identifiable {
 }
 
 enum QuickFixes {
-    static let groups = ["Memory", "Unreal Engine: compatibility", "Unreal Engine: speed", "Graphics", "Video and audio", "Starting the game"]
+    static let groups = ["Memory", "Unreal Engine: compatibility", "Unreal Engine: speed", "Graphics", "Performance (experimental)", "Video and audio", "Starting the game"]
 
     static let all: [QuickFix] = [
         QuickFix(id: "pool-split", group: "Memory", title: "More code memory",
@@ -7233,6 +7233,31 @@ enum QuickFixes {
                  note: "Only if distant textures look wrong since build #22.",
                  lines: [("d3d12-footprint-block", "0")]),
 
+        // perf-m4 (docs/PERF.md): Direct3D 12 levers that exist but are off by default.
+        // Each is its own switch so its effect can be measured alone (FPS overlay and the
+        // [perf] lines, tools/perf/profile_log.py). fence-chain 5 and 6 share a key, so
+        // turning one on turns the other off.
+        QuickFix(id: "perf-async-submit", group: "Performance (experimental)", title: "Submit graphics work on a worker thread",
+                 note: "Direct3D 12. Moves Madeira's command translation off the game's render thread (about 6 ms a frame in Subliminal). Most useful when the GPU is not fully busy.",
+                 lines: [("async-submit", "1")]),
+        QuickFix(id: "perf-fence-overlap", group: "Performance (experimental)", title: "Overlap render passes (safe sync)",
+                 note: "Direct3D 12. A pass's vertex work can start while the previous pass finishes. Keeps the full order otherwise.",
+                 lines: [("fence-chain", "5")]),
+        QuickFix(id: "perf-fence-barrier", group: "Performance (experimental)", title: "Sync only at barriers",
+                 note: "Direct3D 12. GPU work waits only where the game asks for it, instead of draining between every one of ~450 steps a frame. Faster on the GPU; may flicker in some games.",
+                 lines: [("fence-chain", "6")]),
+        QuickFix(id: "perf-fence-early", group: "Performance (experimental)", title: "Signal finished frames sooner",
+                 note: "Direct3D 12. The game hears a frame is done as soon as the GPU finishes it; cleanup moves to a second thread. Smoother frame pacing.",
+                 lines: [("fence-early", "1")]),
+        QuickFix(id: "perf-rp-discard", group: "Performance (experimental)", title: "Skip memory traffic for discarded targets",
+                 note: "Direct3D 12. Honours the game's DiscardResource calls (about 300 a frame in Unreal) on Apple's tile memory. Small saving.",
+                 lines: [("rp-discard", "1")]),
+        QuickFix(id: "perf-rp-carry", group: "Performance (experimental)", title: "Keep render passes open between command lists",
+                 note: "Direct3D 12. Avoids a store and reload when the next list draws to the same targets. Small saving.",
+                 lines: [("rp-carry", "1")]),
+        QuickFix(id: "perf-quiet-log", group: "Performance (experimental)", title: "Quieter logs",
+                 note: "Fewer graphics diagnostics written while playing. Turn off again before sending logs for a rendering problem.",
+                 lines: [("quiet-log", "1")]),
         QuickFix(id: "wg64", group: "Video and audio", title: "Videos in 64-bit games",
                  note: "Plays MP4 videos through Windows' media system (white or black video screens, The Complex). Experimental.",
                  lines: [("env.MADEIRA_WG_64BIT", "1")], bits: 64),
